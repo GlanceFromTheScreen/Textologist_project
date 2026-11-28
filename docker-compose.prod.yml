@@ -1,0 +1,58 @@
+# Те же сервисы и настройки, что в docker-compose.yml; отличаются только image.
+# PostgreSQL запускается в контейнере; данные сохраняются в volume pgdata.
+# Сборка: docker compose -f docker-compose.prod.yml build
+# Запуск готовых образов: docker compose -f docker-compose.prod.yml up -d --no-build
+services:
+  postgres:
+    image: dockerhub.researchpark.ru/postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: textologist_db
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d textologist_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    image: ${CI_REGISTRY_IMAGE:?Set CI_REGISTRY_IMAGE}/backend:${IMAGE_TAG:-latest}
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@postgres:5432/textologist_db
+      DB_SCHEMA: ${DB_SCHEMA:-collations}
+      SECRET_KEY: ${SECRET_KEY}
+      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
+      BOOTSTRAP_USER1_PASSWORD: ${BOOTSTRAP_USER1_PASSWORD:-}
+      BOOTSTRAP_USER2_PASSWORD: ${BOOTSTRAP_USER2_PASSWORD:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
+    volumes:
+      - uploads:/app/uploads
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  frontend:
+    image: ${CI_REGISTRY_IMAGE:?Set CI_REGISTRY_IMAGE}/frontend:${IMAGE_TAG:-latest}
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+    restart: unless-stopped
+    ports:
+      - "${FRONTEND_PORT:-3000}:3000"
+    depends_on:
+      - backend
+
+volumes:
+  pgdata:
+  uploads:

@@ -1,3 +1,5 @@
+# Локальная сборка: docker compose up -d --build
+# PIP_INDEX_URL по умолчанию задаётся в backend/Dockerfile (PyPI).
 services:
   postgres:
     image: postgres:16-alpine

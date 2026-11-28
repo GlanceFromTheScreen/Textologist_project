@@ -11,6 +11,68 @@ Web-приложение для сравнения и анализа текст�
 | `algo/` | Модуль алгоритмов (токенизация, diff и т.д.) |
 | `docs/` | Техническая документация |
 
+## Docker: локальная сборка и GitLab CI
+
+В проекте два самостоятельных Compose-файла с одинаковой конфигурацией сервисов `postgres`, `backend` и `frontend`. Отличаются только поля `image`:
+
+- `docker-compose.yml`: локальная сборка backend/frontend, `postgres:16-alpine`.
+- `docker-compose.prod.yml`: backend/frontend из `${CI_REGISTRY_IMAGE}` с тегом `${IMAGE_TAG:-latest}`, PostgreSQL из `dockerhub.researchpark.ru/postgres:16-alpine`.
+
+В обоих вариантах PostgreSQL запускается отдельным контейнером, данные БД хранятся в volume `pgdata`, загруженные файлы — в `uploads`. Backend подключается к сервису `postgres`, ожидает его healthcheck и выполняет миграции через штатный entrypoint. Контексты сборки, Dockerfile, переменные окружения, порты, volumes и зависимости сервисов совпадают. Каждый Compose используется самостоятельно, без объединения через несколько `-f`.
+
+### Выбор PyPI
+
+Backend использует необязательный `ARG PIP_INDEX_URL=https://pypi.org/simple`. По умолчанию сборка использует PyPI. Для внутреннего зеркала GitLab передаёт build argument:
+
+```bash
+docker compose -f docker-compose.prod.yml build \
+  --build-arg PIP_INDEX_URL=https://repository.researchpark.ru/repository/pypi/simple/ backend
+docker compose -f docker-compose.prod.yml build frontend
+```
+
+Аргумент применяется при установке Python-зависимостей и не сохраняется в `ENV` готового образа. Его можно передать и при локальной сборке. URL указывается без Markdown-скобок.
+
+### Сборка в GitLab через Kaniko
+
+В предоставленном Dockerfile-примере указан runner с Kaniko. Dockerfile проекта не требует Docker-in-Docker или BuildKit cache mounts. Настройка самого runner и авторизация registry остаются в инфраструктурном CI; приведённые ниже команды добавляются в существующие jobs с Kaniko. `CI_REGISTRY_IMAGE` должен указывать на `reg-ai.researchpark.ru/teology/cir_textologist` или фактический namespace проекта в registry.
+
+Backend (контекст — корень проекта):
+
+```bash
+/kaniko/executor \
+  --context "$CI_PROJECT_DIR" \
+  --dockerfile "$CI_PROJECT_DIR/backend/Dockerfile" \
+  --build-arg PIP_INDEX_URL=https://repository.researchpark.ru/repository/pypi/simple/ \
+  --destination "$CI_REGISTRY_IMAGE/backend:$CI_COMMIT_SHA"
+```
+
+Frontend (контекст — папка `frontend`):
+
+```bash
+/kaniko/executor \
+  --context "$CI_PROJECT_DIR/frontend" \
+  --dockerfile "$CI_PROJECT_DIR/frontend/Dockerfile" \
+  --build-arg NEXT_PUBLIC_API_URL="$NEXT_PUBLIC_API_URL" \
+  --destination "$CI_REGISTRY_IMAGE/frontend:$CI_COMMIT_SHA"
+```
+
+Для сборки frontend задайте `NEXT_PUBLIC_API_URL` — URL API, доступный браузеру пользователя. Этот URL встраивается в JavaScript; изменение `.env` на стенде требует пересборки frontend. Секреты приложения и БД для сборки образов не нужны. PostgreSQL использует готовый образ и отдельно не собирается.
+
+### Запуск на стенде
+
+```bash
+cp .env.prod.example .env
+# Заполните POSTGRES_PASSWORD, SECRET_KEY, BOOTSTRAP_ADMIN_PASSWORD,
+# NEXT_PUBLIC_API_URL, CORS_ORIGINS и CI_REGISTRY_IMAGE.
+# IMAGE_TAG — SHA коммита, образы которого опубликованы CI.
+docker login reg-ai.researchpark.ru
+docker compose -f docker-compose.prod.yml pull
+docker compose -f docker-compose.prod.yml up -d --no-build
+docker compose -f docker-compose.prod.yml ps
+```
+
+Для локального запуска используется `docker compose up -d --build` с `.env` из `.env.example`. Обе конфигурации используют один набор runtime-переменных; отдельный `DATABASE_URL` задавать не нужно.
+
 ## Быстрый старт (Docker Compose) — рекомендуется
 
 ### Требования
