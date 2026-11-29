@@ -155,6 +155,11 @@ jobs:
               f'Синхронизация дерева GitHub `main` поверх GitLab `{target}` одним коммитом.\n\n'
               f'Источник: {github_url}\n\n'
               'История GitHub не переносится. Родитель коммита — текущая целевая ветка GitLab.\n\n'
+              '**Для сборки и запуска стенда используйте `docker-compose.prod.yml`** '
+              '(`docker compose -f docker-compose.prod.yml ...`).\n\n'
+              'Домены API/frontend и реальные пароли задаются в серверном `.env` '
+              'по `.env.prod.example`; пароли не коммитить. '
+              '`NEXT_PUBLIC_API_URL` также задаётся при сборке frontend в CI.\n\n'
               '**Влить вручную обычным merge, без squash. Не удалять source branch.**\n'
               f'Не force-push-ить `{target}`. Автоматического merge нет.\n'
           )

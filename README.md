@@ -13,12 +13,26 @@ Web-приложение для сравнения и анализа текст�
 
 ## Docker: локальная сборка и GitLab CI
 
+**Для сборки и запуска стенда используйте `docker-compose.prod.yml`** (явно указывайте `-f docker-compose.prod.yml`). `docker-compose.yml` предназначен для локального запуска.
+
 В проекте два самостоятельных Compose-файла с одинаковой конфигурацией сервисов `postgres`, `backend` и `frontend`. Отличаются только поля `image`:
 
 - `docker-compose.yml`: локальная сборка backend/frontend, `postgres:16-alpine`.
 - `docker-compose.prod.yml`: backend/frontend из `${CI_REGISTRY_IMAGE}` с тегом `${IMAGE_TAG:-latest}`, PostgreSQL из `dockerhub.researchpark.ru/postgres:16-alpine`.
 
 В обоих вариантах PostgreSQL запускается отдельным контейнером, данные БД хранятся в volume `pgdata`, загруженные файлы — в `uploads`. Backend подключается к сервису `postgres`, ожидает его healthcheck и выполняет миграции через штатный entrypoint. Контексты сборки, Dockerfile, переменные окружения, порты, volumes и зависимости сервисов совпадают. Каждый Compose используется самостоятельно, без объединения через несколько `-f`.
+
+### Домены и пароли стенда
+
+В обоих Compose адреса берутся из `.env` без fallback на localhost. Для локального запуска `.env.example` уже содержит локальные URL. Для стенда заполните `.env.prod.example` после копирования в `.env`:
+
+- `NEXT_PUBLIC_API_URL` — публичный адрес API, доступный браузеру пользователя; то же значение передаётся при сборке frontend.
+- `CORS_ORIGINS` — адрес frontend, который пользователь открывает в браузере (схема, домен и при необходимости порт, без пути).
+- `POSTGRES_PASSWORD`, `SECRET_KEY`, `BOOTSTRAP_ADMIN_PASSWORD` — реальные значения только в серверном `.env` или защищённых настройках окружения. В Git хранится шаблон без паролей.
+
+Адреса `example.org` в комментариях — только примеры; реальный домен определяется настройками стенда. DNS, HTTPS и маршрутизация внешнего reverse proxy на frontend/backend настраиваются отдельно. Пустые `NEXT_PUBLIC_API_URL` и `CORS_ORIGINS` приводят к ошибке проверки Compose, чтобы образ случайно не собрался с локальным адресом API. Для сборки через Kaniko проверьте `NEXT_PUBLIC_API_URL` в CI: этот способ не читает Compose.
+
+На существующем стенде не заменяйте `.env` шаблоном. Сохраните текущий пароль БД, ключ JWT и имя Compose-проекта/volumes. Изменение `POSTGRES_PASSWORD` в `.env` само по себе не меняет пароль в существующем PostgreSQL. `BOOTSTRAP_*` не меняют пароли существующих аккаунтов. На новой БД обязательно задайте `BOOTSTRAP_ADMIN_PASSWORD`, иначе приложение создаст `admin/admin`.
 
 ### Выбор PyPI
 
@@ -52,20 +66,22 @@ Frontend (контекст — папка `frontend`):
 /kaniko/executor \
   --context "$CI_PROJECT_DIR/frontend" \
   --dockerfile "$CI_PROJECT_DIR/frontend/Dockerfile" \
-  --build-arg NEXT_PUBLIC_API_URL="$NEXT_PUBLIC_API_URL" \
+  --build-arg NEXT_PUBLIC_API_URL="${NEXT_PUBLIC_API_URL:?Set the public API URL}" \
   --destination "$CI_REGISTRY_IMAGE/frontend:$CI_COMMIT_SHA"
 ```
 
-Для сборки frontend задайте `NEXT_PUBLIC_API_URL` — URL API, доступный браузеру пользователя. Этот URL встраивается в JavaScript; изменение `.env` на стенде требует пересборки frontend. Секреты приложения и БД для сборки образов не нужны. PostgreSQL использует готовый образ и отдельно не собирается.
+Для сборки frontend задайте `NEXT_PUBLIC_API_URL` — URL API, доступный браузеру пользователя. Этот URL встраивается в JavaScript; изменение `.env` на стенде требует пересборки frontend. Секреты приложения и БД для сборки образов не нужны; при сборке через Compose должны быть заданы обе URL-переменные, поскольку Compose проверяет весь файл. PostgreSQL использует готовый образ и отдельно не собирается.
 
 ### Запуск на стенде
 
 ```bash
-cp .env.prod.example .env
+# Только для нового стенда, если .env ещё нет:
+cp -n .env.prod.example .env
 # Заполните POSTGRES_PASSWORD, SECRET_KEY, BOOTSTRAP_ADMIN_PASSWORD,
 # NEXT_PUBLIC_API_URL, CORS_ORIGINS и CI_REGISTRY_IMAGE.
 # IMAGE_TAG — SHA коммита, образы которого опубликованы CI.
 docker login reg-ai.researchpark.ru
+docker compose -f docker-compose.prod.yml config --quiet
 docker compose -f docker-compose.prod.yml pull
 docker compose -f docker-compose.prod.yml up -d --no-build
 docker compose -f docker-compose.prod.yml ps

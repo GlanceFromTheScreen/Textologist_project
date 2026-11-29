@@ -28,7 +28,7 @@ services:
       BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
       BOOTSTRAP_USER1_PASSWORD: ${BOOTSTRAP_USER1_PASSWORD:-}
       BOOTSTRAP_USER2_PASSWORD: ${BOOTSTRAP_USER2_PASSWORD:-}
-      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
+      CORS_ORIGINS: ${CORS_ORIGINS:?Set CORS_ORIGINS to the frontend origin in .env}
     volumes:
       - uploads:/app/uploads
     ports:
@@ -42,7 +42,7 @@ services:
       context: ./frontend
       dockerfile: Dockerfile
       args:
-        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:?Set NEXT_PUBLIC_API_URL to the public API URL before building}
     restart: unless-stopped
     ports:
       - "${FRONTEND_PORT:-3000}:3000"
