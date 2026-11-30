@@ -33,7 +33,8 @@ if config.config_file_name is not None:
 
 target_metadata = Base.metadata
 
-config.set_main_option("sqlalchemy.url", DATABASE_URL)
+# ConfigParser treats % as interpolation; encoded passwords need %% escaping.
+config.set_main_option("sqlalchemy.url", DATABASE_URL.replace("%", "%%"))
 
 def include_name(name, type_, parent_names):
     if type_ == "schema":

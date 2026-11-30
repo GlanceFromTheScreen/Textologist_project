@@ -114,8 +114,8 @@ export default function MatrixPage() {
 
         <div className="grid grid-cols-1 lg:grid-cols-4 gap-8">
             {/* Sidebar: Selection & Config */}
-            <div className="lg:col-span-1 space-y-6">
-                <div className="bg-white p-6 rounded-xl shadow-sm border border-slate-100">
+            <div className="lg:col-span-1 min-w-0 space-y-6">
+                <div className="bg-white p-4 sm:p-6 rounded-xl shadow-sm border border-slate-100 overflow-hidden">
                     <h2 className="font-bold text-lg mb-4 text-slate-800 flex items-center gap-2">
                         <svg className="w-5 h-5 text-indigo-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 6V4m0 2a2 2 0 100 4m0-4a2 2 0 110 4m-6 8a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4m6 6v10m6-2a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4" /></svg>
                         Настройки
@@ -142,14 +142,14 @@ export default function MatrixPage() {
                         </div>
                     </div>
 
-                    <div className="space-y-4">
-                        <div className="mb-4">
+                    <div className="space-y-4 min-w-0">
+                        <div className="mb-4 min-w-0 space-y-3">
                             <SeparatorPicker value={separators} onChange={setSeparators} disabled={loading} />
-                <label className="block text-sm font-semibold text-slate-700 mb-2">Алгоритм</label>
+                            <label className="block text-sm font-semibold text-slate-700">Алгоритм</label>
                             <select 
                                 value={algorithm} 
                                 onChange={(e) => setAlgorithm(e.target.value)}
-                                className="block w-full rounded-md border-slate-200 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 text-sm p-2 bg-slate-50"
+                                className="block w-full min-w-0 rounded-md border-slate-200 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 text-sm p-2 bg-slate-50"
                             >
                                 <option value="levenshtein">Левенштейн</option>
                                 <option value="levenshtein_nested">Левенштейн (вложенный)</option>

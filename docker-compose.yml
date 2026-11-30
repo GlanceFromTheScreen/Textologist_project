@@ -20,9 +20,16 @@ services:
     build:
       context: .
       dockerfile: backend/Dockerfile
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
     restart: unless-stopped
     environment:
-      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@postgres:5432/textologist_db
+      # POSTGRES_* used to build DATABASE_URL with URL-encoded password (see backend/database.py)
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: postgres
+      POSTGRES_DB: textologist_db
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       DB_SCHEMA: ${DB_SCHEMA:-collations}
       SECRET_KEY: ${SECRET_KEY}
       BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
