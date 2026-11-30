@@ -3,10 +3,11 @@ set -e
 
 echo "Waiting for PostgreSQL..."
 until python -c "
-import os, sys
+import sys
 sys.path.insert(0, '/app')
 from sqlalchemy import create_engine, text
-engine = create_engine(os.environ['DATABASE_URL'])
+from backend.database import DATABASE_URL
+engine = create_engine(DATABASE_URL)
 with engine.connect() as conn:
     conn.execute(text('SELECT 1'))
 " 2>/dev/null; do

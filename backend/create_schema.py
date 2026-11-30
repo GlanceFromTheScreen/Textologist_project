@@ -1,14 +1,16 @@
 import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 from sqlalchemy import create_engine, text
 
-# Get config
-DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost/textologist_db")
-DB_SCHEMA = os.getenv("DB_SCHEMA", "public")
+from backend.database import DATABASE_URL, DB_SCHEMA
 
 if DB_SCHEMA == "public":
     print("Schema is 'public', skipping creation (usually exists).")
 else:
-    print(f"Connecting to {DATABASE_URL}...")
+    print(f"Connecting to database (schema={DB_SCHEMA})...")
     engine = create_engine(DATABASE_URL)
     
     with engine.connect() as connection:

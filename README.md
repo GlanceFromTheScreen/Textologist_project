@@ -39,12 +39,12 @@ Web-приложение для сравнения и анализа текст�
 Backend использует необязательный `ARG PIP_INDEX_URL=https://pypi.org/simple`. По умолчанию сборка использует PyPI. Для внутреннего зеркала GitLab передаёт build argument:
 
 ```bash
-docker compose -f docker-compose.prod.yml build \
-  --build-arg PIP_INDEX_URL=https://repository.researchpark.ru/repository/pypi/simple/ backend
+PIP_INDEX_URL=https://repository.researchpark.ru/repository/pypi/simple/ \
+  docker compose -f docker-compose.prod.yml build backend
 docker compose -f docker-compose.prod.yml build frontend
 ```
 
-Аргумент применяется при установке Python-зависимостей и не сохраняется в `ENV` готового образа. Его можно передать и при локальной сборке. URL указывается без Markdown-скобок.
+`PIP_INDEX_URL` передаётся в Dockerfile как build-arg (по умолчанию PyPI), применяется только при установке зависимостей и не остаётся в runtime-образе. URL указывается без Markdown-скобок.
 
 ### Сборка в GitLab через Kaniko
 
@@ -108,7 +108,7 @@ cp .env.example .env
 
 | Переменная | Назначение |
 |------------|------------|
-| `POSTGRES_PASSWORD` | Пароль PostgreSQL (не оставляйте дефолт на сервере) |
+| `POSTGRES_PASSWORD` | Пароль PostgreSQL (не оставляйте дефолт на сервере; спецсимволы URL кодируются автоматически) |
 | `SECRET_KEY` | Ключ JWT (`openssl rand -hex 32`) |
 | `NEXT_PUBLIC_API_URL` | URL backend **с точки зрения браузера** |
 | `CORS_ORIGINS` | URL frontend **с точки зрения браузера** (см. раздел про порты) |
