@@ -70,10 +70,43 @@ jobs:
           SH
           chmod 700 "${GIT_ASKPASS}"
           trap 'rm -f "${GIT_ASKPASS}"' EXIT
+          # Retry read-only operations on transient transport errors. Keep diagnostics
+          # on stderr: ls-remote stdout is used as the exact force-with-lease value.
+          gitlab_read() {
+            local limit="$1" attempt rc output
+            shift
+            output="$(mktemp -d "${RUNNER_TEMP}/gitlab-read.XXXXXX")"
+            for attempt in 1 2 3; do
+              if timeout --kill-after=10s "$limit" \
+                git -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=45 "$@" \
+                >"${output}/stdout" 2>"${output}/stderr"; then
+                cat "${output}/stdout"
+                cat "${output}/stderr" >&2
+                rm -rf "$output"
+                return 0
+              else
+                rc=$?
+              fi
+              cat "${output}/stderr" >&2
+              if (( attempt == 3 )) || {
+                (( rc != 124 && rc != 137 )) && ! grep -Eqi \
+                  'timed out|timeout|Operation too slow|Could not resolve (host|proxy)|Failed to connect|Connection (reset|refused|closed)|Recv failure|Send failure|unexpected disconnect|early EOF|remote end hung up|TLS connection was non-properly terminated|(HTTP[^0-9]*|requested URL returned error: )(500|502|503|504)' \
+                  "${output}/stderr"
+              }; then
+                echo "::error::GitLab $1 failed (exit ${rc}, attempt ${attempt}/3)." >&2
+                rm -rf "$output"
+                return "$rc"
+              fi
+              echo "::warning::GitLab $1 network error; retrying after $((attempt * 5)) seconds (${attempt}/3)." >&2
+              sleep "$((attempt * 5))"
+            done
+          }
+
           git remote add gitlab "https://${GITLAB_HOST}/${GITLAB_PROJECT}.git"
-          git fetch --no-tags gitlab "+refs/heads/${GITLAB_TARGET_BRANCH}:refs/remotes/gitlab/${GITLAB_TARGET_BRANCH}"
+          # Only the current GitLab main commit/tree is needed as the sync parent.
+          gitlab_read 90s fetch --depth=1 --no-tags gitlab "+refs/heads/${GITLAB_TARGET_BRANCH}:refs/remotes/gitlab/${GITLAB_TARGET_BRANCH}"
           TARGET_SHA="$(git rev-parse "refs/remotes/gitlab/${GITLAB_TARGET_BRANCH}")"
-          EXPECTED_SYNC_SHA="$(git ls-remote --heads gitlab "refs/heads/${GITLAB_SYNC_BRANCH}" | cut -f1)"
+          EXPECTED_SYNC_SHA="$(gitlab_read 30s ls-remote --heads gitlab "refs/heads/${GITLAB_SYNC_BRANCH}" | cut -f1)"
 
           git checkout -B "${GITLAB_SYNC_BRANCH}" "${TARGET_SHA}"
           git read-tree -u --reset "${SOURCE_SHA}"
@@ -92,7 +125,10 @@ jobs:
             echo 'changed=true' >> "${GITHUB_OUTPUT}"
           fi
           # The lease also prevents overwriting a concurrent change to the sync branch.
-          git push --force-with-lease="refs/heads/${GITLAB_SYNC_BRANCH}:${EXPECTED_SYNC_SHA}" \
+          # Do not retry writes: a lost response may follow a successful remote push.
+          timeout --kill-after=10s 120s \
+            git -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=45 \
+            push --force-with-lease="refs/heads/${GITLAB_SYNC_BRANCH}:${EXPECTED_SYNC_SHA}" \
             gitlab "HEAD:refs/heads/${GITLAB_SYNC_BRANCH}"
           {
             echo "GitHub main: ${SOURCE_SHA}"
