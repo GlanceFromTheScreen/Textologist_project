@@ -62,7 +62,7 @@ export default function ComparisonStatistics({ stats, loading, error, filter, on
             <span className="block rounded-md px-1 py-2 text-center text-[11px] text-slate-600 peer-checked:bg-indigo-600 peer-checked:text-white peer-focus-visible:ring-2 peer-focus-visible:ring-indigo-400">{option.label}</span>
           </label>)}
       </div>
-      <p className="mt-2 text-xs text-slate-500">Фильтр применяется к гистограммам и таблице. Общие итоги всегда показывают обе категории. Несущественность определяется словесным классом.</p>
+      <p className="mt-2 text-xs text-slate-500">Фильтр применяется к гистограммам и таблице. Общие итоги всегда показывают обе категории. Если все посимвольные изменения несущественны, слово тоже считается несущественным.</p>
     </fieldset>
     {unsaved && <p role="status" className="text-xs text-amber-700">Есть несохранённые правки. Статистика рассчитана по последней сохранённой версии сравнения.</p>}
     {error ? <p role="alert" className="text-sm text-red-600">{error}</p> : !stats ? <p role="status" className="text-sm text-slate-500">Загрузка статистики…</p> :

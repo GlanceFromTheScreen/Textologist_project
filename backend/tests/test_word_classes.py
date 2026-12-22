@@ -212,7 +212,7 @@ class WordClassTests(ComparisonDatabaseTestCase):
         self.assertNotEqual(imported.word_ops[0].class_id, builtin.id)
         self.assertIsNone(imported.word_ops[0].word_class.system_key)
 
-    def test_batch_assignment_preserves_characters_and_other_rows(self):
+    def test_batch_assignment_hides_characters_and_preserves_other_rows(self):
         from backend.routers.comparisons import update_word_classes
         comp = self.upload(OPERATIONS)
         ids = [comp.word_ops[0].id, comp.word_ops[2].id]
@@ -222,7 +222,8 @@ class WordClassTests(ComparisonDatabaseTestCase):
         loaded = read_comparison(comp.id, self.user, self.db)
         self.assertIsNone(loaded.word_ops[1].class_id)
         self.assertIsNone(loaded.word_ops[3].class_id)
-        self.assertEqual(loaded.word_ops[0].char_ops, comp.word_ops[0].char_ops)
+        self.assertEqual(loaded.word_ops[0].char_ops[0].system_key, 'insignificant_char')
+        self.assertEqual(loaded.word_ops[0].significance_backup.chars, [comp.word_ops[0].char_ops[0].class_id])
         repeated = update_word_classes(comp.id, schemas.WordClassBatchUpdate(word_op_ids=ids + ids, class_id=self.builtin().id), self.user, self.db)
         self.assertEqual(len(repeated), 2)
 
@@ -248,3 +249,36 @@ class WordClassTests(ComparisonDatabaseTestCase):
         for ids in [[], [0], [-1], ['123'], [True]]:
             with self.assertRaises(ValidationError):
                 schemas.WordClassBatchUpdate(word_op_ids=ids, class_id=self.builtin().id)
+
+    def test_range_and_undo_restore_distinct_word_classes(self):
+        from backend.routers.comparisons import update_word_classes
+        comp = self.upload(OPERATIONS)
+        first, equal, insertion, _ = comp.word_ops
+        cls = self.make_class()
+        self.assign(first, cls)
+        original = cls.id
+        hidden = self.builtin().id
+
+        def change(rows):
+            data = schemas.WordClassAssignments(assignments=[
+                dict(word_op_id=word.id, previous_class_id=old, class_id=new)
+                for word, old, new in rows
+            ])
+            return update_word_classes(comp.id, data, self.user, self.db)
+
+        rows = [(first, original, hidden), (insertion, None, hidden)]
+        result = change(rows)
+        self.assertEqual([w.class_id for w in result], [hidden, hidden])
+        with self.assertRaises(HTTPException) as conflict:
+            change([(first, hidden, original), (insertion, None, None)])
+        self.assertEqual(conflict.exception.status_code, 409)
+        for bad in [(equal, None, original), (insertion, hidden, self.make_class('char').id),
+                    (insertion, hidden, self.make_class(owner=self.other_user).id)]:
+            with self.assertRaises(HTTPException):
+                change([(first, hidden, original), bad])
+        with self.assertRaises(ValidationError):
+            change([rows[0], rows[0]])
+        change([(word, new, old) for word, old, new in rows])
+        detail = read_comparison(comp.id, self.user, self.db)
+        self.assertEqual([w.class_id for w in detail.word_ops], [original, None, None, None])
+        self.assertEqual(detail.word_ops[0].char_ops, first.char_ops)

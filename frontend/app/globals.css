@@ -72,3 +72,70 @@ body {
 .comparison-layout[data-resizing="true"] .comparison-workspace {
   transition: none;
 }
+
+.compare-action {
+  @apply inline-flex items-center justify-center gap-2 rounded-lg border border-violet-400 bg-white px-3 py-2 text-sm font-medium text-violet-800 transition-colors;
+}
+.compare-action:enabled:hover, .compare-action[aria-pressed="true"] {
+  @apply bg-violet-50 border-violet-600;
+}
+.compare-action:focus-visible {
+  @apply outline outline-2 outline-offset-2 outline-violet-500;
+}
+.compare-action:disabled {
+  @apply opacity-50;
+}
+.compare-action[data-success="true"], .compare-action[data-success="true"]:hover {
+  @apply bg-emerald-50 text-emerald-800 border-emerald-300 opacity-100;
+}
+
+.comparison-layout .comparison-flow {
+  scroll-margin-top: 11rem;
+}
+.comparison-layout .comparison-flow button {
+  scroll-margin-top: 11rem;
+}
+.comparison-tools .compare-action {
+  @apply w-10 h-10 p-0 shrink-0;
+}
+.comparison-tools .compare-action[aria-pressed="true"]:not([data-success="true"]) {
+  @apply bg-violet-100 ring-2 ring-violet-100;
+}
+.comparison-tools .preset-pair .compare-action {
+  @apply border-0 rounded-none;
+}
+
+[data-picking-range="true"] .comparison-flow {
+  user-select: none;
+  cursor: crosshair;
+}
+[data-picking-range="true"] .comparison-flow button {
+  cursor: crosshair;
+  scroll-margin-block: 11rem 6rem;
+}
+[data-picking-range="true"] [data-flow-index]:hover,
+[data-picking-range="true"] [data-flow-index]:focus-visible {
+  outline: 2px solid #8b5cf6;
+  outline-offset: 1px;
+  border-radius: 4px;
+}
+[data-picking-range="true"] [data-flow-index][data-range] {
+  background-color: #ede9fe !important;
+  box-shadow: 3px 0 #ede9fe, -3px 0 #ede9fe;
+  color: #4c1d95;
+}
+[data-picking-range="true"] [data-flow-index][data-range="edge"] {
+  background-color: #ddd6fe !important;
+  border-radius: 4px;
+  outline: 2px solid #7c3aed;
+}
+[data-picking-range="true"] [data-range] span {
+  color: #5b21b6;
+}
+.comparison-tools .preset-pair .compare-action:first-child {
+  @apply rounded-l-lg;
+}
+.comparison-tools .preset-pair .compare-action:last-child {
+  @apply rounded-r-lg;
+  box-shadow: inset 1px 0 #ddd6fe;
+}

@@ -1,12 +1,12 @@
 "use client";
 
-import { useState } from 'react';
-import ChangePopover from './ChangePopover';
+import type { ReactNode } from 'react';
+import type { CharOp } from '@/app/utils/wordOpLogic';
 import { TranspositionPreview } from './TranspositionToken';
 import { ClassifiedWord, WordClass } from './WordClassSidebar';
 
 export interface PreviewWord extends ClassifiedWord {
-  char_ops?: { op_type: string; from_str: string; to_str: string; class_id: number | null }[];
+  char_ops?: CharOp[];
 }
 
 /** The original change presentation, deliberately composed only of noninteractive spans. */
@@ -30,21 +30,13 @@ export function ReadOnlyChange({ word, classes, pairNumber }: { word: PreviewWor
   </span>;
 }
 
-export default function InsignificantReplacement({ word, index, classes, onSelect, pairNumber }: {
-  pairNumber?: number; word: PreviewWord; index: number; classes: WordClass[]; onSelect: () => void;
+export default function InsignificantReplacement({ word, index, onSelect, children }: {
+  word: PreviewWord; index: number; onSelect: () => void; children?: ReactNode;
 }) {
-  const [anchor, setAnchor] = useState<HTMLElement | null>(null);
-  const label = word.op_type === "transpose" ? "Скрытая перестановка" : "Скрытая замена";
-  return <span className="mr-1.5 inline-flex flex-col items-center align-bottom justify-end min-h-[3.5rem]">
-    <button type="button" aria-label={`${label}: ${word.base_token} → ${word.other_token}`} aria-haspopup="dialog" aria-expanded={!!anchor}
-      className="pdf-exclude w-4 h-4 mb-1 rounded-full border border-slate-400 text-slate-600 text-[10px] font-sans leading-none hover:bg-slate-100"
-      onClick={e => setAnchor(anchor ? null : e.currentTarget)}>i</button>
+  return <span className="mr-1.5 inline-flex flex-col items-center align-bottom justify-end gap-1">
+    {children}
     <button type="button" data-word-index={index} data-flow-index={index} onClick={onSelect}
       aria-label={`Словесное изменение: ${word.base_token} → ${word.other_token}`} title="Несущественные изменения"
       className="comparison-token-text whitespace-pre-wrap leading-normal px-0 py-0.5 border-b-2 border-transparent text-black bg-transparent focus-visible:outline-indigo-600">{word.base_token}</button>
-    {anchor && <ChangePopover anchor={anchor} title={label} onClose={() => setAnchor(null)}>
-      <div className="py-3 text-center"><ReadOnlyChange word={word} classes={classes} pairNumber={pairNumber} /></div>
-      <p className="text-xs text-slate-500 mt-3">Для изменения разметки выберите другой словесный класс, нажав на чёрное слово в тексте.</p>
-    </ChangePopover>}
   </span>;
 }

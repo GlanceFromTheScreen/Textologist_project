@@ -149,3 +149,103 @@ class ContextualPresetTests(ComparisonDatabaseTestCase):
         self.assertEqual(matcher.character('change','a','o','cat','coat'),1)
         self.assertIsNone(matcher.character('change','a','o','pat','pot'))
         self.assertEqual(matcher.word('replace','cot','cat'),3)
+
+    def edit(self, comp, rules, word_ops=None):
+        from backend.routers.comparisons import edit_preset
+        detail = read_comparison(comp.id, self.user, self.db)
+        return edit_preset(comp.id, schemas.PresetEdit(
+            revision=detail.preset_revision, rules=rules, word_ops=word_ops), self.user, self.db)
+
+    def publish(self, detail, name=None):
+        from backend.routers.comparisons import publish_preset
+        return publish_preset(detail.id, schemas.PresetPublish(
+            revision=detail.preset_revision, name=name), self.user, self.db)
+
+    def test_draft_global_exact_exception_and_restore(self):
+        comp = self.run_pair('вѣка вѣра', 'века вера')
+        char = sorted(comp.word_ops, key=lambda w: w.order_index)[0].char_ops[0]
+        char.class_id = self.char_class.id
+        self.db.commit()
+        hidden = self.db.query(models.ClassCatalog).filter_by(system_key='insignificant_char').one()
+        rule = dict(kind='char', op_type='change', from_str='е', to_str='ѣ',
+                    context_mode='all', class_id=hidden.id)
+        detail = self.edit(comp, [rule])
+        self.assertTrue(detail.preset_modified)
+        self.assertEqual([w.char_ops[0].class_id for w in detail.word_ops], [hidden.id, hidden.id])
+        exact = dict(rule, context_mode='exact', base_word='вера', other_word='вѣра', class_id=self.char_class.id)
+        detail = self.edit(comp, [rule, exact])
+        self.assertEqual([w.char_ops[0].class_id for w in detail.word_ops], [hidden.id, self.char_class.id])
+        published = self.publish(detail, 'Все')
+        self.assertFalse(published.preset_modified)
+        self.assertEqual(self.run_pair('дело', 'дѣло', published.selected_preset_id).char_ops[0].class_id, hidden.id)
+        self.assertEqual(self.run_pair('вера', 'вѣра', published.selected_preset_id).char_ops[0].class_id, self.char_class.id)
+        self.assertEqual(self.run_pair('вера', 'вѣръ', published.selected_preset_id).char_ops[0].class_id, hidden.id)
+        detail = self.edit(comp, [], [w.model_dump() for w in detail.word_ops])
+        self.assertEqual([w.char_ops[0].class_id for w in detail.word_ops], [self.char_class.id, None])
+        self.assertEqual(len(read_preset(published.selected_preset_id, self.user, self.db).rules), 2)
+        self.publish(detail)
+        self.assertTrue(all(r.is_deleted for r in read_preset(published.selected_preset_id, self.user, self.db).rules))
+
+    def test_snapshot_copy_removal_update_and_deletion(self):
+        from backend.routers.presets import delete_preset
+        preset = self.source_preset('вѣка', 'века')
+        original = self.run_pair('века', 'вѣка', preset.id)
+        other = self.run_pair('кот', 'кит', preset.id)
+        self.assertEqual(len(read_comparison(other.id, self.user, self.db).preset_rules), 2)
+        words = [r for r in read_comparison(original.id, self.user, self.db).preset_rules if r.kind == 'word']
+        detail = self.edit(original, words)
+        self.assertIsNone(detail.word_ops[0].char_ops[0].class_id)
+        self.assertEqual(detail.word_ops[0].class_id, self.word_class.id)
+        copy = self.publish(detail, 'Копия')
+        self.assertNotEqual(copy.selected_preset_id, preset.id)
+        self.assertEqual(len(read_preset(preset.id, self.user, self.db).rules), 2)
+        self.publish(self.edit(other, []))
+        self.assertIsNone(self.run_pair('века', 'вѣка', preset.id).word_ops[0].class_id)
+        delete_preset(copy.selected_preset_id, self.user, self.db)
+        detached = read_comparison(original.id, self.user, self.db)
+        self.assertIsNone(detached.selected_preset_id)
+        self.assertEqual(len(detached.preset_rules), 1)
+        self.assertTrue(detached.preset_modified)
+
+    def test_bad_class_duplicate_foreign_and_stale_updates(self):
+        from backend.routers.comparisons import edit_preset
+        comp = self.run_pair('вѣка', 'века')
+        rule = dict(kind='word', op_type='replace', from_str='века', to_str='вѣка', class_id=self.word_class.id)
+        for rules in [[rule, rule], [dict(rule, class_id=self.char_class.id)], [dict(rule, context_mode='all')]]:
+            with self.assertRaises(HTTPException):
+                self.edit(comp, rules)
+        detail = self.edit(comp, [rule])
+        self.assertEqual(detail.word_ops[0].class_id, self.word_class.id)
+        for user, status in [(self.other_user, 404), (self.user, 409)]:
+            with self.assertRaises(HTTPException) as raised:
+                edit_preset(comp.id, schemas.PresetEdit(revision=0, rules=[]), user, self.db)
+            self.assertEqual(raised.exception.status_code, status)
+
+    def test_removed_preloaded_rule_is_available_and_library_conflicts_are_safe(self):
+        preset = self.source_preset('вѣка', 'века')
+        a = self.run_pair('кот', 'кит', preset.id)
+        b = self.run_pair('вѣка', 'века', preset.id)
+        detail_a = self.edit(a, [])
+        self.assertEqual(len(detail_a.preset_removed), 2)
+        detail_b = self.edit(b, [r for r in detail_a.preset_removed if r.kind == 'char'])
+        self.publish(detail_b)
+        with self.assertRaises(HTTPException) as conflict:
+            self.publish(detail_a)
+        self.assertEqual(conflict.exception.status_code, 409)
+        self.assertEqual(len(self.edit(a, detail_a.preset_removed).preset_rules), 2)
+        self.assertEqual(sum(not r.is_deleted for r in read_preset(preset.id, self.user, self.db).rules), 1)
+
+    def test_word_rule_cascades_to_characters_and_removal_restores_them(self):
+        comp = self.run_pair('вѣка', 'века')
+        comp.char_ops[0].class_id = self.char_class.id
+        self.db.commit()
+        hidden = self.db.query(models.ClassCatalog).filter_by(system_key='insignificant').one()
+        rule = dict(kind='word', op_type='replace', from_str='века', to_str='вѣка', class_id=hidden.id)
+        detail = self.edit(comp, [rule])
+        self.assertEqual(detail.word_ops[0].char_ops[0].system_key, 'insignificant_char')
+        preset = self.publish(detail, 'Слово')
+        new = self.run_pair('века', 'вѣка', preset.selected_preset_id)
+        self.assertEqual(new.char_ops[0].assigned_class.system_key, 'insignificant_char')
+        detail = self.edit(comp, [])
+        self.assertEqual(detail.word_ops[0].char_ops[0].class_id, self.char_class.id)
+        self.assertIsNone(detail.word_ops[0].class_id)

@@ -177,12 +177,20 @@ class ComparisonCreate(TokenizationSettings):
     algorithm: Optional[ComparisonAlgorithm] = ComparisonAlgorithm.levenshtein
 
 class CharOpInput(BaseModel):
+    system_key: Optional[Literal["insignificant_char"]] = None
     op_type: OpType
     from_str: str
     to_str: str
     class_id: Optional[int] = Field(default=None, ge=1, strict=True)
 
+class SignificanceBackup(BaseModel):
+    class_id: Optional[int] = Field(default=None, ge=1, strict=True)
+    word_class: Optional[WordClassDescription] = None
+    chars: Optional[List[Optional[Annotated[int, Field(ge=1, strict=True)]]]] = None
+
+
 class TranspositionPart(BaseModel):
+    significance_backup: Optional[SignificanceBackup] = None
     op_type: Literal["replace"] = "replace"
     base_index: Optional[int] = Field(default=None, ge=0, strict=True)
     other_index: Optional[int] = Field(default=None, ge=0, strict=True)
@@ -201,6 +209,7 @@ class TranspositionPart(BaseModel):
 
 
 class WordOpInput(BaseModel):
+    significance_backup: Optional[SignificanceBackup] = None
     transpose_parts: Optional[List[TranspositionPart]] = Field(default=None, min_length=2, max_length=2)
     op_type: WordOpType
     base_index: Optional[int] = None
@@ -273,6 +282,7 @@ class CharDiffRequest(BaseModel):
     other_token: str
 
 class CharOpRead(BaseModel):
+    system_key: Optional[Literal["insignificant_char"]] = None
     id: int
     op_type: OpType
     from_str: str
@@ -283,6 +293,9 @@ class CharOpRead(BaseModel):
         from_attributes = True
 
 class WordOpRead(BaseModel):
+    significance_backup: Optional[SignificanceBackup] = None
+    # class_id is always the manual assignment used for saving and presets.
+    effective_class_id: Optional[int] = None
     transpose_parts: Optional[List[TranspositionPart]] = None
     id: int
     op_type: WordOpType
@@ -325,8 +338,6 @@ class ComparisonRead(TokenizationSettings):
     class Config:
         from_attributes = True
 
-class ComparisonDetail(ComparisonRead):
-    word_ops: List[WordOpRead]
 
 # Comparison Update Schemas
 
@@ -336,10 +347,26 @@ class WordClassUpdate(BaseModel):
 class WordClassBatchUpdate(WordClassUpdate):
     word_op_ids: List[Annotated[int, Field(ge=1, strict=True)]] = Field(min_length=1, max_length=50000)
 
+class WordClassAssignment(WordClassUpdate):
+    word_op_id: int = Field(ge=1, strict=True)
+    previous_class_id: Optional[int] = Field(..., ge=1, strict=True)
+
+
+class WordClassAssignments(BaseModel):
+    assignments: List[WordClassAssignment] = Field(min_length=1, max_length=50000)
+
+    @model_validator(mode="after")
+    def distinct_words(self):
+        if len({a.word_op_id for a in self.assignments}) != len(self.assignments):
+            raise ValueError("Each word operation can occur only once")
+        return self
+
+
 class CharOpUpdate(BaseModel):
     class_id: Optional[int]
 
 class CharOpGroupUpdate(BaseModel):
+    char_op_ids: Optional[List[Annotated[int, Field(ge=1, strict=True)]]] = Field(default=None, min_length=1)
     op_type: OpType
     from_str: str
     to_str: str
@@ -359,6 +386,7 @@ class CharOpGroupResponse(BaseModel):
 # Presets Schemas
 
 class PresetRuleBase(BaseModel):
+    context_mode: Literal["legacy", "exact", "all"] = "legacy"
     kind: Literal["char", "word"] = "char"
     op_type: Literal["change", "replace", "insert", "delete", "transpose"]
     base_word: Optional[str] = None
@@ -367,6 +395,28 @@ class PresetRuleBase(BaseModel):
     from_str: str
     to_str: str
     class_id: Optional[int]
+
+class ComparisonDetail(ComparisonRead):
+    word_ops: List[WordOpRead]
+    selected_preset_id: Optional[int] = None
+    preset_name: Optional[str] = None
+    preset_rules: List[PresetRuleBase] = Field(default_factory=list)
+    preset_removed: List[PresetRuleBase] = Field(default_factory=list)
+    preset_revision: int = 0
+    preset_modified: bool = False
+
+
+class PresetEdit(BaseModel):
+    revision: int = Field(ge=0)
+    rules: List[PresetRuleBase]
+    word_ops: Optional[List[WordOpInput]] = None
+
+
+class PresetPublish(BaseModel):
+    revision: int = Field(ge=0)
+    # Supplying a name always creates an independent copy.
+    name: Optional[ComparisonTitle] = None
+
 
 class PresetRuleCreate(PresetRuleBase):
     pass
@@ -474,7 +524,7 @@ class ClassCreate(ClassBase):
     code: ClassCode = Field(default_factory=lambda: uuid.uuid4().hex)
 
 class ClassRead(ClassBase):
-    system_key: Optional[Literal["insignificant"]] = None
+    system_key: Optional[Literal["insignificant", "insignificant_char"]] = None
     id: int
     owner_user_id: Optional[int]
     is_global: bool = False

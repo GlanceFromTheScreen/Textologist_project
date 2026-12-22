@@ -426,24 +426,46 @@ The mandatory global word class **Несущественные изменени�
 `b7d930e5a612` installs it for all existing and future users; it cannot be hidden
 or overridden. Ordinary classes with the same name have no special behavior.
 
-* Replacements render their original word in black, with a separate `i` above.
-  Its read-only popup preserves the original replacement and character badges.
-  Click the black word to change its class and restore the editable full view.
-* Insertions/deletions leave zero-width anchors and move into a separate margin
-  `i`. The popup shows each hidden change with its preceding/following word within
-  the same paragraph and a class selector to restore it. If a line also has normal
-  word-class notes, both margin buttons are shown.
-* Hiding changes only presentation. Word operations, character classifications,
-  order, source texts and comparison statistics are retained. JSON includes the
-  system key and imports map it to the local built-in class without duplication.
+* Hidden replacements show the original word in black. Hidden insertions and
+  deletions retain zero-width anchors. These word changes and hidden transpositions
+  share one grey `i` at the start
+  of each rendered line. Its popup lists changes in reading order with context
+  from the same paragraph. Change a word class there to restore its markup.
+  Visible word-class notes keep their separate coloured margin button.
+* Assigning the built-in class to a replacement also assigns its character
+  counterpart to every character change. Restoring the word restores each
+  previous character class, including independently hidden changes. JSON
+  exports include the backup and imports remap its IDs.
 
 Click a number in the comparison's left margin to mark all changed word operations
 in that numbered fragment as insignificant. Numbers identify original paragraph
-blocks, including any visual line wraps. Unchanged words and character classes
-are preserved. Saved operations are updated atomically in one request; after
+blocks, including any visual line wraps. Unchanged words are preserved.
+Saved operations are updated atomically in one request. After
 structural editing, the action updates the pending operations and **Save to
 History** persists them. Empty/already-insignificant fragments show a disabled
 action with an explanation.
+
+### Insignificant character changes
+
+Migration `d6f91c43a78e` installs the protected character class **Несущественные
+изменения** (`insignificant_char`). Select a badge, choose its class and check
+the occurrences to update. **Выбрать все** toggles the entire group. **Показать**
+scrolls to the occurrence without changing the selection. The group PATCH
+accepts an optional nonempty `char_op_ids` list scoped to this comparison and
+the exact operation. Omitting it preserves the original whole-group behavior.
+
+Click the grey **i** above a word to edit its hidden character changes. It stays
+next to any remaining badges, independently of the word markers in the margin. A replacement
+with at least one change and no visible badges automatically counts as
+insignificant. The comparison detail reports this as `effective_class_id`.
+Migration `f21d36c7459b` synchronizes active word and character classes in
+storage and saves earlier assignments in `significance_backup`. In API responses,
+`effective_class_id` reflects the persisted word class and `class_id` remains
+the independently editable word class. Restoring an individual character restores
+the previous word class and leaves all other character assignments intact.
+Character statistics include individually hidden changes in the insignificant
+filter even when the surrounding word is still significant. JSON imports
+remap the protected character class by its system key.
 
 ### Adjacent transpositions (Tr)
 
@@ -476,3 +498,18 @@ for the reversible editor transitions.
 У администратора на главной и в навигации доступен раздел «Пользователи» (`/users`). Он может создать аккаунт с логином и паролем, изменить логин и установить новый пароль. Пустое поле нового пароля сохраняет прежний. Пароли и хеши не возвращаются в списке пользователей.
 
 Административные API `/users/` защищены проверкой роли из базы. При изменении логина или пароля старые сессии этого аккаунта перестают действовать; остальные пользователи продолжают работать. Если администратор меняет свои данные, ему нужно войти заново. Миграция на версию токенов с ID аккаунта также требует повторного входа для старых сессий.
+
+## Пресеты на странице сравнения
+
+«Посимвольный пресет» и «Словесный пресет» открывают два раздела одного пресета. Через «+» можно выбрать уже размеченные изменения и вернуть удалённые правила исходного пресета. Счётчик показывает число групп правил. Повторения одной замены с одним классом и одинаковым режимом контекста собраны вместе.
+
+- Сохранение правки в панели сразу обновляет разметку текущего сравнения. Правила хранятся вместе со сравнением. Чтобы оставить новое сравнение в истории, нажмите «Сохранить в историю».
+- «Выбрать все» отмечает показанные пары слов. «Все контексты» распространяет посимвольное правило и на будущие пары. Конкретная пара имеет приоритет. Все правила работают в обе стороны.
+- Старые правила сохраняют сопоставление по одному общему слову до изменения набора контекстов. Старые правила без пары слов остаются отключёнными. Режим «Все контексты» всегда выбирается явно.
+- «Обновить пресет» записывает оба раздела в библиотеку для будущих сравнений. «Сохранить как новый» создаёт независимую копию. Удалённые правила можно восстановить в разделе «Пресеты».
+
+## Класс для диапазона слов
+
+Нажмите на маркер «Выделить словесные изменения» рядом с карандашом и выберите первое и последнее слово в любом порядке. Оба края входят в диапазон. Он может пересекать строки и абзацы. Скрытые вставки и удаления временно видны с пунктирным подчёркиванием.
+
+Во всплывающем окне выберите словесный класс или «Без класса» и нажмите «Применить». Изначально выбран класс «Несущественные изменения». Неизменённые слова сохраняются. Класс «Несущественные изменения» распространяется на все изменения символов внутри выбранных замен. Esc отменяет выделение. После применения кнопка «Отменить» в уведомлении возвращает предыдущий класс каждого изменения. Для выделения целого абзаца по-прежнему можно нажать на его номер.

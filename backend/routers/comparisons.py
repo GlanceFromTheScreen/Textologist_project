@@ -7,13 +7,15 @@ from typing import Callable, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status, File, UploadFile
 from pydantic import TypeAdapter, ValidationError
 from fastapi.responses import StreamingResponse
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 from sqlalchemy import desc
 
 import algo
 from .. import schemas, models, dependencies, database
 from ..reconstructed_texts import restore_comparison_texts
 from ..class_access import validate_class_ids
+from .. import preset_editor as editor
+from ..significance import Significance
 from ..preset_matching import PresetMatcher, collect_preset_rules
 from .classes import read_classes
 
@@ -42,6 +44,44 @@ def word_records(operations):
         yield word
         yield from word.transpose_parts or []
 
+
+def class_ids(records, kind):
+    for record in records:
+        if kind == "word":
+            yield record.class_id
+            if record.significance_backup:
+                yield record.significance_backup.class_id
+        else:
+            for char in record.char_ops:
+                yield char.class_id
+            if record.significance_backup:
+                yield from record.significance_backup.chars or []
+
+
+def saved_backup(record, word_ids=None, char_ids=None):
+    backup = record.significance_backup
+    if not backup or backup.chars is None:
+        return None
+    if record.op_type != "replace" or not backup.chars or len(backup.chars) != len(record.char_ops):
+        raise HTTPException(422, "Количество исходных классов не совпадает с числом изменений.")
+    if word_ids is None:
+        return dict(class_id=backup.class_id, chars=backup.chars)
+    return dict(class_id=word_ids.get(backup.class_id), chars=[char_ids.get(i) for i in backup.chars])
+
+
+def sync_replacements(comp_id, db):
+    db.flush()
+    significance = Significance.load(db)
+    words = db.query(models.ComparisonWordOp).filter_by(
+        comparison_id=comp_id, op_type=models.WordOpType.replace
+    ).options(selectinload(models.ComparisonWordOp.char_ops)).all()
+    for word in words:
+        if word.significance_backup and (word.class_id != significance.word or
+                any(c.class_id != significance.char for c in word.char_ops) or
+                word.significance_backup['class_id'] == significance.word):
+            raise HTTPException(422, "Некорректная сохранённая разметка слова.")
+        significance.sync(word)
+    db.flush()
 
 
 @router.post("/import", response_model=schemas.ComparisonDetail, status_code=201)
@@ -79,11 +119,13 @@ def import_comparison(
     word_descriptions = {}
     records = list(word_records(word_ops))
     for operation in records:
-        if operation.word_class is not None:
-            previous = word_descriptions.get(operation.class_id)
-            if previous is not None and previous != operation.word_class:
+        for entry in (operation, operation.significance_backup):
+            if not entry or entry.word_class is None:
+                continue
+            previous = word_descriptions.get(entry.class_id)
+            if previous is not None and previous != entry.word_class:
                 raise HTTPException(422, "Conflicting word-class descriptions for the same class_id")
-            word_descriptions[operation.class_id] = operation.word_class
+            word_descriptions[entry.class_id] = entry.word_class
 
     filename = (file.filename or "comparison.json").replace("\\", "/").rsplit("/", 1)[-1]
     title = filename.rsplit(".", 1)[0].strip()[:200] or "Импортированное сравнение"
@@ -94,10 +136,16 @@ def import_comparison(
         restore_comparison_texts(db, comp, word_ops)
         # IDs in a file belong to its source database. Never attach them to an
         # unrelated local class, even if that class happens to have the same ID.
-        class_ids = sorted({c.class_id for w in records for c in w.char_ops if c.class_id is not None})
+        source_ids = sorted(set(class_ids(records, "char")) - {None})
         class_map = {}
         import_key = uuid.uuid4().hex
-        for source_id in class_ids:
+        hidden_sources = {c.class_id for w in records for c in w.char_ops if c.system_key == "insignificant_char"}
+        if len(hidden_sources) > 1 or None in hidden_sources or any(c.class_id in hidden_sources and not c.system_key for w in records for c in w.char_ops):
+            raise HTTPException(422, "Invalid or conflicting built-in character class")
+        for source_id in source_ids:
+            if source_id in hidden_sources:
+                class_map[source_id] = db.query(models.ClassCatalog).filter_by(system_key="insignificant_char").one().id
+                continue
             imported_class = models.ClassCatalog(
                 owner_user_id=current_user.id,
                 code=f"import:{import_key}:{source_id}",
@@ -109,7 +157,7 @@ def import_comparison(
             class_map[source_id] = imported_class.id
 
         word_class_map = {}
-        for source_id in sorted({w.class_id for w in records if w.class_id is not None}):
+        for source_id in sorted(set(class_ids(records, "word")) - {None}):
             description = word_descriptions.get(source_id)
             if description and description.system_key == "insignificant":
                 builtin = db.query(models.ClassCatalog).filter_by(system_key="insignificant", kind="word", owner_user_id=None).one()
@@ -137,9 +185,11 @@ def import_comparison(
                 other_token=operation.other_token,
                 base_paragraph_index=operation.base_paragraph_index,
                 class_id=word_class_map.get(operation.class_id),
+                significance_backup=saved_backup(operation, word_class_map, class_map),
                 transpose_parts=[{
                     **part.model_dump(mode="json"),
                     "class_id": word_class_map.get(part.class_id),
+                    "significance_backup": saved_backup(part, word_class_map, class_map),
                     "char_ops": [{**char.model_dump(mode="json"), "class_id": class_map.get(char.class_id)} for char in part.char_ops],
                 } for part in operation.transpose_parts] if operation.transpose_parts else None,
             )
@@ -155,6 +205,7 @@ def import_comparison(
                     class_id=class_map.get(char.class_id),
                     source=models.CharOpSource.manual if char.class_id is not None else models.CharOpSource.classifier,
                 ))
+        sync_replacements(comp.id, db)
         db.commit()
     except Exception:
         db.rollback()
@@ -270,7 +321,7 @@ def execute_comparison(
         ).first()
         if not preset:
             raise HTTPException(404, "Preset not found")
-        preset_rules = preset.rules
+        preset_rules = editor.active_rules(preset)
     accessible_classes = {c.id: c for c in read_classes(current_user, db)}
     matcher = PresetMatcher(preset_rules, accessible_classes)
 
@@ -292,6 +343,7 @@ def execute_comparison(
         algorithm=models.ComparisonAlgorithm(algorithm_name),
         selected_font_id=comp_data.font_id,
         selected_preset_id=comp_data.preset_id,
+        preset_draft=dict(rules=preset_rules, original=preset_rules) if comp_data.preset_id else None,
         saved=False,
     )
     db.add(db_comp)
@@ -338,6 +390,8 @@ def execute_comparison(
                     **character,
                 ))
 
+    if preset_rules:
+        sync_replacements(db_comp.id, db)
     db.commit()
     db.refresh(db_comp)
     return db_comp
@@ -460,7 +514,9 @@ def read_comparison(
     current_user: models.User = Depends(dependencies.get_current_active_user),
     db: Session = Depends(dependencies.get_db)
 ):
-    comp = db.query(models.Comparison).filter(models.Comparison.id == comp_id, models.Comparison.owner_user_id == current_user.id).first()
+    comp = db.query(models.Comparison).options(
+        selectinload(models.Comparison.word_ops).selectinload(models.ComparisonWordOp.char_ops)
+    ).filter(models.Comparison.id == comp_id, models.Comparison.owner_user_id == current_user.id).first()
     if not comp:
         raise HTTPException(status_code=404, detail="Comparison not found")
     
@@ -470,9 +526,34 @@ def read_comparison(
         word.char_ops.sort(key=lambda x: x.id)
     
     # Populate title fields
-    comp_detail = schemas.ComparisonDetail.from_orm(comp)
-    effective_classes = {cls.id: cls for cls in read_classes(current_user, db) if cls.kind == schemas.ClassKind.word}
+    comp_detail = schemas.ComparisonDetail.model_validate(comp)
+    preset = selected_preset(comp, db)
+    draft = comp.preset_draft or {}
+    rules = draft['rules'] if draft else editor.active_rules(preset)
+    comp_detail.preset_rules = [schemas.PresetRuleBase(**r) for r in rules]
+    keys = {editor.identity(rule) for rule in rules}
+    comp_detail.preset_removed = [schemas.PresetRuleBase(**r) for r in draft.get('original', [])
+                                  if editor.identity(r) not in keys and r['class_id']
+                                  and (r['kind'] == 'word' or r['base_word'] or r['context_mode'] == 'all')]
+    comp_detail.preset_name = preset.name if preset else None
+    comp_detail.preset_revision = draft.get('revision', 0)
+    comp_detail.preset_modified = not editor.same_rules(rules, draft.get('original', rules))
+    catalog = read_classes(current_user, db)
+    effective_classes = {cls.id: cls for cls in catalog if cls.kind == schemas.ClassKind.word}
+    builtins = {cls.system_key: cls.id for cls in catalog if cls.system_key}
+    # The API keeps the independently editable word class separate from the
+    # persisted effective class. Clients can round-trip both via the characters.
+    for word in comp_detail.word_ops:
+        word.effective_class_id = word.class_id
+        if word.significance_backup and word.significance_backup.chars is None:
+            word.class_id = word.significance_backup.class_id
+            word.significance_backup = None
     for word in word_records(comp_detail.word_ops):
+        if word.significance_backup:
+            prior = effective_classes.get(word.significance_backup.class_id)
+            word.significance_backup.word_class = schemas.WordClassDescription.model_validate(prior) if prior else None
+        for char in word.char_ops:
+            char.system_key = "insignificant_char" if char.class_id == builtins["insignificant_char"] else None
         cls = effective_classes.get(word.class_id)
         word.word_class = schemas.WordClassDescription.model_validate(cls) if cls else None
     if comp.base_text:
@@ -482,25 +563,16 @@ def read_comparison(
         
     return comp_detail
 
-@router.post("/{comp_id}/save")
-def save_comparison(
-    comp_id: int,
-    save_req: schemas.ComparisonSaveRequest,
-    current_user: models.User = Depends(dependencies.get_current_active_user),
-    db: Session = Depends(dependencies.get_db)
-):
-    comp = db.query(models.Comparison).filter(models.Comparison.id == comp_id, models.Comparison.owner_user_id == current_user.id).first()
-    if not comp:
-        raise HTTPException(status_code=404, detail="Comparison not found")
-        
-    if save_req.word_ops is not None:
-        validate_class_ids(db, current_user.id, (w.class_id for w in word_records(save_req.word_ops)), "word")
-        validate_class_ids(db, current_user.id, (c.class_id for w in word_records(save_req.word_ops) for c in w.char_ops), "char")
+def replace_operations(comp, words, db):
+    comp_id = comp.id
+    if words is not None:
+        validate_class_ids(db, comp.owner_user_id, class_ids(word_records(words), "word"), "word")
+        validate_class_ids(db, comp.owner_user_id, class_ids(word_records(words), "char"), "char")
         comp.dirty_for_preset = True
         db.query(models.ComparisonWordOp).filter(models.ComparisonWordOp.comparison_id == comp_id).delete(synchronize_session=False)
         db.flush()
         
-        for idx, w_op_in in enumerate(save_req.word_ops):
+        for idx, w_op_in in enumerate(words):
             db_w_op = models.ComparisonWordOp(
                 comparison_id=comp.id,
                 op_type=models.WordOpType(w_op_in.op_type.value),
@@ -511,6 +583,7 @@ def save_comparison(
                 base_paragraph_index=w_op_in.base_paragraph_index,
                 order_index=idx,
                 class_id=w_op_in.class_id,
+                significance_backup=saved_backup(w_op_in),
                 transpose_parts=[p.model_dump(mode="json") for p in w_op_in.transpose_parts] if w_op_in.transpose_parts else None,
             )
             db.add(db_w_op)
@@ -527,7 +600,22 @@ def save_comparison(
                     source=models.CharOpSource.manual if c_op_in.class_id else models.CharOpSource.classifier
                 )
                 db.add(db_c_op)
+        sync_replacements(comp.id, db)
+        db.expire(comp, ['word_ops', 'char_ops'])
 
+
+@router.post("/{comp_id}/save")
+def save_comparison(
+    comp_id: int,
+    save_req: schemas.ComparisonSaveRequest,
+    current_user: models.User = Depends(dependencies.get_current_active_user),
+    db: Session = Depends(dependencies.get_db)
+):
+    comp = db.query(models.Comparison).filter(models.Comparison.id == comp_id, models.Comparison.owner_user_id == current_user.id).with_for_update(of=models.Comparison).first()
+    if not comp:
+        raise HTTPException(status_code=404, detail="Comparison not found")
+
+    replace_operations(comp, save_req.word_ops, db)
     comp.saved = True
     db.commit()
     return {"ok": True}
@@ -563,26 +651,37 @@ def delete_comparison(
 @router.patch("/{comp_id}/word-classes", response_model=List[schemas.WordOpRead])
 def update_word_classes(
     comp_id: int,
-    update_data: schemas.WordClassBatchUpdate,
+    update_data: schemas.WordClassBatchUpdate | schemas.WordClassAssignments,
     current_user: models.User = Depends(dependencies.get_current_active_user),
     db: Session = Depends(dependencies.get_db),
 ):
-    comp = db.query(models.Comparison).filter_by(id=comp_id, owner_user_id=current_user.id).first()
+    comp = db.query(models.Comparison).filter_by(id=comp_id, owner_user_id=current_user.id).with_for_update(of=models.Comparison).first()
     if comp is None:
         raise HTTPException(404, "Comparison not found")
-    ids = set(update_data.word_op_ids)
+    # A range may have a different previous class for every word. Both the
+    # assignment and its undo must succeed in full, including the stale-data check.
+    if isinstance(update_data, schemas.WordClassAssignments):
+        targets = {item.word_op_id: item.class_id for item in update_data.assignments}
+        expected = {item.word_op_id: item.previous_class_id for item in update_data.assignments}
+    else:
+        targets = dict.fromkeys(update_data.word_op_ids, update_data.class_id)
+        expected = None
+    ids = set(targets)
     words = db.query(models.ComparisonWordOp).filter(
         models.ComparisonWordOp.comparison_id == comp_id,
         models.ComparisonWordOp.id.in_(ids),
-    ).all()
+    ).options(selectinload(models.ComparisonWordOp.char_ops)).order_by(models.ComparisonWordOp.id).with_for_update().all()
     # Validate the entire batch before changing anything: no partial assignments.
     if len(words) != len(ids):
         raise HTTPException(404, "Word operation not found in this comparison")
     if any(word.op_type == models.WordOpType.equal for word in words):
         raise HTTPException(422, "Unchanged words cannot have a word-change class")
-    validate_class_ids(db, current_user.id, [update_data.class_id], "word")
+    if expected is not None and any(Significance.manual(word) != expected[word.id] for word in words):
+        raise HTTPException(409, "Разметка уже изменилась. Обновите страницу и выделите фрагмент заново.")
+    validate_class_ids(db, current_user.id, targets.values(), "word")
+    significance = Significance.load(db)
     for word in words:
-        word.class_id = update_data.class_id
+        significance.set_word(word, targets[word.id])
     db.commit()
     detail = read_comparison(comp_id, current_user, db)
     return [word for word in detail.word_ops if word.id in ids]
@@ -598,13 +697,13 @@ def update_word_op(
     word = db.query(models.ComparisonWordOp).join(models.Comparison).filter(
         models.ComparisonWordOp.id == word_op_id,
         models.Comparison.owner_user_id == current_user.id,
-    ).first()
+    ).with_for_update(of=models.Comparison).first()
     if word is None:
         raise HTTPException(404, "Word operation not found")
     if word.op_type == models.WordOpType.equal:
         raise HTTPException(422, "Unchanged words cannot have a word-change class")
     validate_class_ids(db, current_user.id, [update_data.class_id], "word")
-    word.class_id = update_data.class_id
+    Significance.load(db).set_word(word, update_data.class_id)
     db.commit()
     # Resolve display overrides just as in comparison reads and JSON exports.
     detail = read_comparison(word.comparison_id, current_user, db)
@@ -621,7 +720,7 @@ def update_char_op(
     char_op = db.query(models.ComparisonCharOp).join(models.Comparison).filter(
         models.ComparisonCharOp.id == char_op_id,
         models.Comparison.owner_user_id == current_user.id
-    ).first()
+    ).with_for_update(of=models.Comparison).first()
     
     if not char_op:
         raise HTTPException(status_code=404, detail="CharOp not found")
@@ -629,11 +728,17 @@ def update_char_op(
     validate_class_ids(db, current_user.id, [update_data.class_id], "char")
     char_op.class_id = update_data.class_id
     char_op.source = models.CharOpSource.manual
+    significance = Significance.load(db)
+    if char_op.word_op:
+        significance.changed_chars(char_op.word_op)
     char_op.comparison.dirty_for_preset = True
     
     db.commit()
     db.refresh(char_op)
-    return char_op
+    result = schemas.CharOpRead.model_validate(char_op)
+    if result.class_id == significance.char:
+        result.system_key = 'insignificant_char'
+    return result
 
 @router.get("/{comp_id}/char-op-group", response_model=schemas.CharOpGroupResponse)
 def get_char_op_group(
@@ -677,21 +782,32 @@ def update_char_op_group(
     current_user: models.User = Depends(dependencies.get_current_active_user),
     db: Session = Depends(dependencies.get_db)
 ):
-    comp = db.query(models.Comparison).filter(models.Comparison.id == comp_id, models.Comparison.owner_user_id == current_user.id).first()
+    comp = db.query(models.Comparison).filter(models.Comparison.id == comp_id, models.Comparison.owner_user_id == current_user.id).with_for_update(of=models.Comparison).first()
     if not comp:
         raise HTTPException(status_code=404, detail="Comparison not found")
         
     validate_class_ids(db, current_user.id, [update_data.class_id], "char")
-    db.query(models.ComparisonCharOp).filter(
+    operations = db.query(models.ComparisonCharOp).filter(
         models.ComparisonCharOp.comparison_id == comp_id,
         models.ComparisonCharOp.op_type == update_data.op_type,
         models.ComparisonCharOp.from_str == update_data.from_str,
-        models.ComparisonCharOp.to_str == update_data.to_str
-    ).update({
-        models.ComparisonCharOp.class_id: update_data.class_id,
-        models.ComparisonCharOp.source: models.CharOpSource.manual
-    }, synchronize_session=False)
-    
+        models.ComparisonCharOp.to_str == update_data.to_str,
+    )
+    # Omission retains the original apply-to-all API. Reject stale selections atomically.
+    if update_data.char_op_ids is not None:
+        ids = set(update_data.char_op_ids)
+        operations = operations.filter(models.ComparisonCharOp.id.in_(ids))
+        if len(operations.with_entities(models.ComparisonCharOp.id).with_for_update().all()) != len(ids):
+            raise HTTPException(409, "Список изменений устарел. Обновите сравнение.")
+    chars = operations.options(selectinload(models.ComparisonCharOp.word_op)
+                               .selectinload(models.ComparisonWordOp.char_ops)).all()
+    for char in chars:
+        char.class_id = update_data.class_id
+        char.source = models.CharOpSource.manual
+    significance = Significance.load(db)
+    for word in {c.word_op for c in chars if c.word_op}:
+        significance.changed_chars(word)
+
     comp.dirty_for_preset = True
     db.commit()
     
@@ -709,7 +825,7 @@ def save_as_preset(
         raise HTTPException(status_code=404, detail="Comparison not found")
         
     classes = {c.id: c for c in read_classes(current_user, db)}
-    rules = collect_preset_rules(comp.word_ops, classes)
+    rules = collect_preset_rules(read_comparison(comp_id, current_user, db).word_ops, classes)
 
     new_preset = models.Preset(
         owner_user_id=current_user.id,
@@ -728,3 +844,68 @@ def save_as_preset(
     db.commit()
     db.refresh(new_preset)
     return new_preset
+
+
+def selected_preset(comp, db):
+    if comp.selected_preset_id:
+        return db.query(models.Preset).filter_by(id=comp.selected_preset_id, owner_user_id=comp.owner_user_id).first()
+
+
+def editable_comparison(db, user_id, comp_id, revision):
+    comp = db.query(models.Comparison).filter_by(id=comp_id, owner_user_id=user_id).with_for_update().first()
+    if not comp:
+        raise HTTPException(404, "Comparison not found")
+    if (comp.preset_draft or {}).get('revision', 0) != revision:
+        raise HTTPException(409, 'Правила уже изменены. Обновите страницу.')
+    return comp
+
+
+@router.put("/{comp_id}/preset-rules", response_model=schemas.ComparisonDetail)
+def edit_preset(comp_id: int, data: schemas.PresetEdit,
+                current_user: models.User = Depends(dependencies.get_current_active_user),
+                db: Session = Depends(dependencies.get_db)):
+    comp = editable_comparison(db, current_user.id, comp_id, data.revision)
+    draft = comp.preset_draft or {}
+    previous = draft['rules'] if draft else editor.active_rules(selected_preset(comp, db))
+    classes = {c.id: c for c in read_classes(current_user, db)}
+    rules = editor.validate_rules(data.rules, previous, classes)
+    replace_operations(comp, data.word_ops, db)
+    comp = db.query(models.Comparison).options(
+        selectinload(models.Comparison.word_ops).selectinload(models.ComparisonWordOp.char_ops)
+    ).filter_by(id=comp.id).one()
+    manual = editor.apply_changes(comp, previous, rules, classes)
+    comp.preset_draft = dict(rules=rules, original=draft.get('original', previous),
+                             manual=manual, revision=data.revision + 1)
+    comp.dirty_for_preset = not editor.same_rules(rules, comp.preset_draft['original'])
+    db.commit()
+    return read_comparison(comp_id, current_user, db)
+
+
+@router.post("/{comp_id}/publish-preset", response_model=schemas.ComparisonDetail)
+def publish_preset(comp_id: int, data: schemas.PresetPublish,
+                   current_user: models.User = Depends(dependencies.get_current_active_user),
+                   db: Session = Depends(dependencies.get_db)):
+    comp = editable_comparison(db, current_user.id, comp_id, data.revision)
+    draft = comp.preset_draft or {}
+    rules = draft.get('rules', [])
+    if data.name:
+        preset = models.Preset(name=data.name, owner_user_id=current_user.id,
+                               created_from_text_a_id=comp.base_text_id,
+                               created_from_text_b_id=comp.other_text_id)
+        db.add(preset)
+        db.flush()
+        comp.selected_preset_id = preset.id
+    else:
+        preset = db.query(models.Preset).filter_by(
+            id=comp.selected_preset_id, owner_user_id=current_user.id).with_for_update().first()
+        if not preset:
+            raise HTTPException(404, 'Выберите название нового пресета.')
+        if not editor.same_rules(draft.get('original', []), editor.active_rules(preset)):
+            raise HTTPException(409, 'Пресет уже изменён в другом сравнении. Сохраните его как новый.')
+    for kind in ('word', 'char'):
+        validate_class_ids(db, current_user.id, [r['class_id'] for r in rules if r['kind'] == kind], kind)
+    editor.write_library_rules(preset, rules)
+    comp.preset_draft = dict(draft, rules=rules, original=rules, revision=data.revision + 1)
+    comp.dirty_for_preset = False
+    db.commit()
+    return read_comparison(comp_id, current_user, db)

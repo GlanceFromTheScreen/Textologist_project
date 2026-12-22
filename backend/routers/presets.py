@@ -3,6 +3,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import func
 from typing import List
 from .. import schemas, models, dependencies
+from ..preset_editor import active_rules, identity
 
 router = APIRouter(
     prefix="/presets",
@@ -56,6 +57,11 @@ def delete_preset(
     if not preset:
         raise HTTPException(status_code=404, detail="Preset not found")
     
+    for comp in db.query(models.Comparison).filter_by(selected_preset_id=preset.id):
+        draft = comp.preset_draft or dict(rules=active_rules(preset))
+        comp.selected_preset_id = None
+        comp.preset_draft = dict(draft, original=[], revision=draft.get('revision', 0) + 1)
+    db.flush()
     db.delete(preset)
     db.commit()
     return {"ok": True}
@@ -87,6 +93,9 @@ def restore_rule(preset_id: int, rule_id: int,
                  current_user: models.User = Depends(dependencies.get_current_active_user),
                  db: Session = Depends(dependencies.get_db)):
     rule = owned_rule(db, current_user.id, preset_id, rule_id)
+    key = identity(schemas.PresetRuleBase.model_validate(rule, from_attributes=True).model_dump())
+    if rule.is_deleted and any(identity(r) == key for r in active_rules(rule.preset)):
+        raise HTTPException(409, 'В этом контексте уже есть правило. Сначала удалите его.')
     rule.is_deleted = False
     db.commit()
     db.refresh(rule)

@@ -139,6 +139,7 @@ class PresetRule(Base):
     op_type = Column(String(16), nullable=False)
     base_word = Column(Text, nullable=True)
     other_word = Column(Text, nullable=True)
+    context_mode = Column(String(10), nullable=False, default="legacy", server_default="legacy")
     is_deleted = Column(Boolean, nullable=False, default=False, server_default="false")
     from_str = Column(Text, nullable=False, default="")
     to_str = Column(Text, nullable=False, default="")
@@ -167,6 +168,7 @@ class Comparison(Base):
     
     algorithm = Column(Enum(ComparisonAlgorithm), default=ComparisonAlgorithm.levenshtein)
     selected_font_id = Column(Integer, ForeignKey("fonts.id"), nullable=True)
+    preset_draft = Column(JSON, nullable=True)
     selected_preset_id = Column(Integer, ForeignKey("presets.id"), nullable=True)
     
     saved = Column(Boolean, default=False)
@@ -195,6 +197,7 @@ class ComparisonWordOp(Base):
     base_paragraph_index = Column(Integer, nullable=True) # 0-based storage, 1-based display
     order_index = Column(Integer, nullable=False, server_default='0')
     transpose_parts = Column(JSON, nullable=True)
+    significance_backup = Column(JSON(none_as_null=True), nullable=True)
     class_id = Column(Integer, ForeignKey("class_catalog.id"), nullable=True)
     
     created_at = Column(DateTime(timezone=True), server_default=func.now())

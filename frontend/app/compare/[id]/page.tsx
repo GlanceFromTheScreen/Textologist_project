@@ -1,23 +1,28 @@
 "use client";
 
+import { CaseSensitive, Check, Download, Pencil, Save, BarChart3, TextCursorInput, Highlighter, Undo2, Redo2, Loader2 } from 'lucide-react';
+import PresetSidebar from '@/components/PresetSidebar';
+import { grouped, Kind, PresetState, Rule, titles } from '@/lib/presetRules';
+import CharClassSidebar from '@/components/CharClassSidebar';
 import { operationLabel } from '@/lib/labels';
 import { separatorLabel } from '@/components/SeparatorPicker';
-import { useEffect, useState, useRef, CSSProperties } from 'react';
+import { useEffect, useState, useRef, useCallback, CSSProperties } from 'react';
 import SidebarResizeHandle from '@/components/SidebarResizeHandle';
 import ComparisonStatistics, { ComparisonStats, StatsFilter } from '@/components/ComparisonStatistics';
 import api from '@/lib/api';
 import WordClassSidebar, { WordClass, resolveWordClass, wordChangeLabel, isInsignificant } from '@/components/WordClassSidebar';
 import WordClassAnnotations from '@/components/WordClassAnnotations';
+import HiddenCharacters from '@/components/HiddenCharacters';
 import InsignificantReplacement from '@/components/InsignificantChange';
 import RowClassAction from '@/components/RowClassAction';
 import TranspositionToken from '@/components/TranspositionToken';
 import { apiErrorMessage } from '@/lib/errors';
-import { useRouter } from 'next/navigation';
+import WordRange, { Assignment, RangeUndo } from '@/components/WordRange';
 import { 
   getAvailableActions, 
   applyAction, 
   getActionLabel, 
-  WordOp as UtilsWordOp 
+  CharOp, WordOp as UtilsWordOp
 } from '@/app/utils/wordOpLogic';
 
 interface ClassItem extends WordClass {
@@ -32,27 +37,30 @@ interface FontItem {
   name: string;
 }
 
-interface CharOp {
-  id: number;
-  op_type: 'insert' | 'delete' | 'change';
-  from_str: string;
-  to_str: string;
-  class_id: number | null;
+type WordOp = UtilsWordOp;
+
+// Mirror persisted class transitions while a structural edit still has temporary IDs.
+function withWordClass(word: WordOp, cls: WordClass | undefined, hiddenId: number | undefined): WordOp {
+  const next: WordOp = { ...word, class_id: cls?.id ?? null, word_class: cls ? {
+    code: cls.code, display_name: cls.display_name, color_hex: cls.color_hex,
+    system_key: cls.system_key === 'insignificant' ? 'insignificant' : null,
+  } : null };
+  if (word.op_type !== 'replace' || !word.char_ops.length || hiddenId == null) return next;
+  if (cls?.system_key === 'insignificant') {
+    next.significance_backup = word.significance_backup ?? {
+      class_id: word.class_id ?? null, word_class: word.word_class,
+      chars: word.char_ops.map(c => c.class_id),
+    };
+    next.char_ops = word.char_ops.map(c => ({ ...c, class_id: hiddenId }));
+  } else if (word.significance_backup) {
+    const backup = word.significance_backup;
+    next.char_ops = word.char_ops.map((c, i) => ({ ...c, class_id: backup.chars[i] ?? null }));
+    next.significance_backup = null;
+  }
+  return next;
 }
 
-interface WordOp {
-  transpose_parts?: UtilsWordOp[] | null;
-  id: number;
-  op_type: 'equal' | 'insert' | 'delete' | 'replace' | 'transpose';
-  base_token: string | null;
-  other_token: string | null;
-  base_paragraph_index: number | null;
-  char_ops: CharOp[];
-  class_id?: number | null;
-  word_class?: { code: string; display_name: string; color_hex: string; system_key?: 'insignificant' | null } | null;
-}
-
-interface Comparison {
+interface Comparison extends PresetState {
   separators?: string[];
   id: number;
   title?: string | null;
@@ -62,13 +70,6 @@ interface Comparison {
   base_text_title?: string;
   other_text_title?: string;
   word_ops: WordOp[];
-}
-
-interface GroupItem {
-    char_op_id: number;
-    old_word: string;
-    new_word: string;
-    class_id: number | null;
 }
 
 export default function ComparisonResultPage({ params }: { params: { id: string } }) {
@@ -86,16 +87,20 @@ export default function ComparisonResultPage({ params }: { params: { id: string 
   const [editFuture, setEditFuture] = useState<WordOp[][]>([]);
   const [editingBusy, setEditingBusy] = useState(false);
   const [operationsDirty, setOperationsDirty] = useState(false);
-  const [showPresetForm, setShowPresetForm] = useState(false);
-  const [presetName, setPresetName] = useState('');
-  const [presetError, setPresetError] = useState('');
-  const [presetSuccess, setPresetSuccess] = useState('');
+  const [pickingRange, setPickingRange] = useState(false);
+  const [rangeUndo, setRangeUndo] = useState<Assignment[] | null>(null);
+  const cancelRange = useCallback(() => setPickingRange(false), []);
+  const [presetKind, setPresetKind] = useState<Kind | null>(null);
+  const [success, setSuccess] = useState('');
+  useEffect(() => {
+    if (!success) return;
+    const timer = window.setTimeout(() => setSuccess(''), 2400);
+    return () => window.clearTimeout(timer);
+  }, [success]);
   const contentRef = useRef<HTMLDivElement>(null);
   const [selectedOp, setSelectedOp] = useState<CharOp | null>(null);
-  const [groupItems, setGroupItems] = useState<GroupItem[]>([]);
-  const [applyToAll, setApplyToAll] = useState(false);
-  const [selectedClassId, setSelectedClassId] = useState<string>('');
-  
+  const [selectionKey, setSelectionKey] = useState(0);
+  const highlight = useRef<Animation | null>(null);
   // Stats state
   const [showStats, setShowStats] = useState(false);
   const [stats, setStats] = useState<ComparisonStats | null>(null);
@@ -114,9 +119,8 @@ export default function ComparisonResultPage({ params }: { params: { id: string 
 
   const [sidebarWidth, setSidebarWidth] = useState(384);
   const [resizingSidebar, setResizingSidebar] = useState(false);
-  const sidebarOpen = selectedWordIndex !== null || !!selectedOp || showStats || (isEditMode && selectedWordIndices.length > 0);
+  const sidebarOpen = !!presetKind || selectedWordIndex !== null || !!selectedOp || showStats || (isEditMode && selectedWordIndices.length > 0);
 
-  const router = useRouter();
 
   const loadData = () => {
       Promise.all([
@@ -125,6 +129,7 @@ export default function ComparisonResultPage({ params }: { params: { id: string 
           api.get('/fonts/', { params: { limit: 1000 } })
       ]).then(([compRes, classesRes, fontsRes]) => {
           setComp(compRes.data);
+          cancelRange(); setRangeUndo(null);
           setEditPast([]); setEditFuture([]); setOperationsDirty(false);
           setSelectedWordIndex(null); setSelectedOp(null); setSelectedWordIndices([]);
           setClasses(classesRes.data);
@@ -232,88 +237,111 @@ export default function ComparisonResultPage({ params }: { params: { id: string 
 
   const handleBadgeClick = (op: CharOp) => {
       setSelectedWordIndex(null);
+      setPresetKind(null);
       setSelectedOp(op);
       setShowStats(false);
-      setSelectedClassId(op.class_id ? op.class_id.toString() : '');
-      setApplyToAll(false);
-      setGroupItems((comp?.word_ops || []).flatMap(word => word.char_ops
-        .filter(c => c.op_type === op.op_type && c.from_str === op.from_str && c.to_str === op.to_str)
-        .map(c => ({ char_op_id: c.id, old_word: word.base_token || '', new_word: word.other_token || '', class_id: c.class_id }))));
+      setSelectionKey(key => key + 1);
+      setIsEditMode(false);
+      setSelectedWordIndices([]);
+  };
+
+  const showOccurrence = (wordIndex: number, charIndex: number) => {
+    const root = contentRef.current;
+    const word = root?.querySelector<HTMLElement>(`[data-word-index="${wordIndex}"]`);
+    if (!word) return;
+    highlight.current?.cancel();
+    word.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+    const target = root?.querySelector<HTMLElement>(`[data-char-index="${wordIndex}-${charIndex}"]`) || word;
+    highlight.current = target.animate([
+      { boxShadow: '0 0 0 3px #4f46e5', offset: 0 },
+      { boxShadow: '0 0 0 3px #4f46e5', offset: 0.8 },
+      { boxShadow: '0 0 0 3px transparent' },
+    ], { duration: 2400 });
   };
 
   const handleAssignWordClassAt = async (index: number, classId: number | null, createdClass?: WordClass) => {
       if (!comp) return;
       const word = comp.word_ops[index];
       const cls = createdClass || classes.find(c => c.id === classId && c.kind === 'word');
-      let updated = { ...word, class_id: classId, word_class: cls ? { code: cls.code, display_name: cls.display_name, color_hex: cls.color_hex, system_key: cls.system_key ?? null } : null };
+      let updated = withWordClass(word, cls, hiddenCharId);
       if (!operationsDirty) {
         const response = await api.patch(`/comparisons/word-ops/${word.id}`, { class_id: classId });
         updated = response.data;
       }
+      setRangeUndo(null);
       setComp(current => current ? { ...current, word_ops: current.word_ops.map((op, i) => i === index ? updated : op) } : current);
   };
 
-  const handleMakeRowInsignificant = async (indices: number[]) => {
-      if (!comp) return;
-      const cls = classes.find(item => item.system_key === 'insignificant' && item.kind === 'word');
-      if (!cls) throw new Error('Предустановленный класс недоступен. Обновите страницу.');
-      const targets = indices.filter(index => comp.word_ops[index].op_type !== 'equal' && !isInsignificant(comp.word_ops[index], classes));
-      if (!targets.length) return;
-      const targetSet = new Set(targets);
-      if (operationsDirty) {
-          setComp(current => current ? { ...current, word_ops: current.word_ops.map((word, index) => targetSet.has(index) ? {
-              ...word, class_id: cls.id, word_class: { code: cls.code, display_name: cls.display_name, color_hex: cls.color_hex, system_key: cls.system_key },
-          } : word) } : current);
-      } else {
-          const response = await api.patch(`/comparisons/${params.id}/word-classes`, {
-              word_op_ids: targets.map(index => comp.word_ops[index].id), class_id: cls.id,
-          });
-          const updated = new Map<number, WordOp>(response.data.map((word: WordOp) => [word.id, word]));
-          setComp(current => current ? { ...current, word_ops: current.word_ops.map(word => updated.get(word.id) || word) } : current);
-      }
-      setSelectedOp(null);
-      setSelectedWordIndex(null);
-      setSelectedWordIndices([]);
-      setIsEditMode(false);
+  const toggleRange = () => {
+    setSelectedWordIndices([]); setSelectedWordIndex(null); setSelectedOp(null);
+    setIsEditMode(false); setShowStats(false); setPresetKind(null);
+    setPickingRange(active => !active);
   };
 
-  const handleSaveClass = async () => {
-      if (!selectedOp) return;
-      const classIdVal = selectedClassId ? parseInt(selectedClassId) : null;
-      try {
-          if (operationsDirty) {
-              setComp(current => current ? { ...current, dirty_for_preset: true, word_ops: current.word_ops.map(word => ({ ...word,
-                char_ops: word.char_ops.map(c => (c === selectedOp || (applyToAll && c.op_type === selectedOp.op_type && c.from_str === selectedOp.from_str && c.to_str === selectedOp.to_str)) ? { ...c, class_id: classIdVal } : c)
-              })) } : current);
-              setSelectedOp(null);
-              return;
-          }
-          if (applyToAll) {
-              await api.patch(`/comparisons/${params.id}/char-op-group`, {
-                  op_type: selectedOp.op_type,
-                  from_str: selectedOp.from_str,
-                  to_str: selectedOp.to_str,
-                  class_id: classIdVal
-              });
-          } else {
-              await api.patch(`/comparisons/char-ops/${selectedOp.id}`, {
-                  class_id: classIdVal
-              });
-          }
-          const compRes = await api.get(`/comparisons/${params.id}`);
-          setComp(compRes.data);
-          setSelectedOp(null);
-      } catch (e) {
-          console.error(e);
-          alert('Не удалось сохранить класс');
+  const applyAssignments = async (changes: Assignment[], undo = false) => {
+    if (!comp || editingBusy || !changes.length) return;
+    setEditingBusy(true);
+    try {
+      // Temporary operation IDs are not unique. Address local edits by position.
+      const updated = new Map<number, WordOp>();
+      if (operationsDirty) {
+        const catalogue = new Map(classes.map(c => [c.id, c]));
+        changes.forEach(({ index, after }) => {
+          const cls = after === null ? null : catalogue.get(after);
+          updated.set(index, withWordClass(comp.word_ops[index], cls ?? undefined, hiddenCharId));
+        });
+      } else {
+        const assignments = changes.map(({ index, before, after }) => ({
+          word_op_id: comp.word_ops[index].id, previous_class_id: before, class_id: after,
+        }));
+        const response = await api.patch<WordOp[]>(`/comparisons/${params.id}/word-classes`, { assignments });
+        const byId = new Map(response.data.map(w => [w.id, w]));
+        changes.forEach(({ index }) => updated.set(index, byId.get(comp.word_ops[index].id)!));
       }
+      setComp(prev => prev && { ...prev, word_ops: prev.word_ops.map((w, i) => updated.get(i) || w) });
+      setRangeUndo(undo ? null : changes.map(({ index, before, after }) => ({ index, before: after, after: before })));
+      cancelRange();
+      setSelectedOp(null); setSelectedWordIndex(null); setSelectedWordIndices([]); setIsEditMode(false);
+      setSuccess('range');
+    } finally { setEditingBusy(false); }
+  };
+
+  const handleMakeRowInsignificant = async (indices: number[]) => {
+    if (!comp) return;
+    const cls = classes.find(item => item.system_key === 'insignificant' && item.kind === 'word');
+    if (!cls) throw new Error('Предустановленный класс недоступен. Обновите страницу.');
+    const targets = indices.filter(index => comp.word_ops[index].op_type !== 'equal' && !isInsignificant(comp.word_ops[index], classes));
+    await applyAssignments(targets.map(index => ({ index, before: comp.word_ops[index].class_id ?? null, after: cls.id })));
+  };
+
+  const handleSaveClass = async (changes: Set<CharOp>, classId: number | null) => {
+    if (!selectedOp || !comp || !changes.size) return;
+    if (!operationsDirty) {
+      await api.patch(`/comparisons/${params.id}/char-op-group`, {
+        op_type: selectedOp.op_type, from_str: selectedOp.from_str, to_str: selectedOp.to_str,
+        class_id: classId, char_op_ids: Array.from(changes, c => c.id),
+      });
+    }
+    setComp(current => current ? { ...current, dirty_for_preset: true,
+      word_ops: current.word_ops.map(word => {
+        if (!word.char_ops.some(c => changes.has(c))) return word;
+        const char_ops = word.char_ops.map(c => changes.has(c) ? { ...c, class_id: classId } : c);
+        const backup = word.significance_backup;
+        if (backup && char_ops.some(c => c.class_id !== hiddenCharId)) {
+          return { ...word, char_ops, class_id: backup.class_id, word_class: backup.word_class, significance_backup: null };
+        }
+        return { ...word, char_ops };
+      }),
+    } : current);
+    setRangeUndo(null);
+    setSelectedOp(current => current === selectedOp ? null : current);
   };
 
   const handleSaveComparison = async () => {
+      setEditingBusy(true);
       try {
-          // Send current word_ops if any changes made
           await api.post(`/comparisons/${params.id}/save`, {
-              word_ops: comp?.word_ops
+              word_ops: operationsDirty ? comp?.word_ops : undefined
           });
           const response = await api.get(`/comparisons/${params.id}`);
           setComp(response.data);
@@ -321,46 +349,52 @@ export default function ComparisonResultPage({ params }: { params: { id: string 
           setSelectedOp(null);
           setSelectedWordIndex(null);
           setSelectedWordIndices([]);
-          alert('Сравнение сохранено в истории!');
+
       } catch (e) {
           console.error(e);
           alert('Не удалось сохранить сравнение');
-      }
+      } finally { setEditingBusy(false); }
   };
 
-  const handleSaveAsPreset = async () => {
-      const name = presetName;
-      if (!name?.trim() || !comp || editingBusy) return;
-      setEditingBusy(true);
-      setPresetError(''); setPresetSuccess('');
-      try {
-          if (operationsDirty) {
-              await api.post(`/comparisons/${params.id}/save`, { word_ops: comp.word_ops });
-              const saved = await api.get(`/comparisons/${params.id}`);
-              setComp(saved.data);
-              setOperationsDirty(false);
-              setSelectedOp(null);
-              setSelectedWordIndex(null);
-              setSelectedWordIndices([]);
-          }
-          await api.post(`/comparisons/${params.id}/save-as-preset`, {
-              name: name.trim(),
-              description: `Создано из сравнения №${params.id}`
-          });
-          setPresetSuccess(name.trim());
-          setShowPresetForm(false); setPresetName('');
-          setComp(current => current ? { ...current, dirty_for_preset: false } : current);
-      } catch (e) {
-          console.error(e);
-          setPresetError(apiErrorMessage(e, 'Не удалось сохранить пресет.'));
-      } finally { setEditingBusy(false); }
+  const togglePreset = (kind: Kind) => {
+    cancelRange();
+    setPresetKind(prev => prev === kind ? null : kind);
+    setSelectedWordIndex(null); setSelectedOp(null); setShowStats(false);
+    setIsEditMode(false); setSelectedWordIndices([]);
+  };
+
+  const changeRules = async (rules: Rule[]) => {
+    if (!comp) return;
+    setEditingBusy(true);
+    try {
+      const response = await api.put<Comparison>(`/comparisons/${params.id}/preset-rules`, {
+        revision: comp.preset_revision, rules, word_ops: operationsDirty ? comp.word_ops : undefined,
+      });
+      setComp(response.data);
+      setOperationsDirty(false);
+      setStats(null); setRangeUndo(null);
+      setSuccess(presetKind || '');
+    } finally { setEditingBusy(false); }
+  };
+
+  const publishRules = async (name?: string) => {
+    if (!comp) return;
+    setEditingBusy(true);
+    try {
+      const response = await api.post<Comparison>(`/comparisons/${params.id}/publish-preset`, {
+        revision: comp.preset_revision, name,
+      });
+      setComp(prev => prev && { ...response.data, word_ops: prev.word_ops });
+      setSuccess(presetKind || '');
+    } finally { setEditingBusy(false); }
   };
 
   const handleExportJson = () => {
       if (!comp) return;
       const exportWord = (word: WordOp): object => {
           const cls = resolveWordClass(word, classes);
-          return { ...word, class_id: word.class_id ?? null,
+          return { ...word, class_id: word.class_id ?? null, effective_class_id: undefined,
+              char_ops: word.char_ops.map(c => ({ ...c, system_key: c.class_id === hiddenCharId ? 'insignificant_char' : null })),
               word_class: cls ? { code: cls.code, display_name: cls.display_name, color_hex: cls.color_hex, system_key: cls.system_key ?? null } : null,
               transpose_parts: word.transpose_parts?.map(part => exportWord(part)) ?? null };
       };
@@ -379,6 +413,7 @@ export default function ComparisonResultPage({ params }: { params: { id: string 
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
+      setSuccess('export');
   };
 
   const handleExportPdf = async () => {
@@ -425,6 +460,7 @@ export default function ComparisonResultPage({ params }: { params: { id: string 
         offsetY += sliceH;
       }
       pdf.save(`comparison-${comp.id}.pdf`);
+      setSuccess('export');
     } catch (e) {
       console.error(e);
       alert('Не удалось создать PDF. Попробуйте ещё раз или используйте экспорт JSON.');
@@ -436,6 +472,7 @@ export default function ComparisonResultPage({ params }: { params: { id: string 
   const handleWordClick = (index: number, op: UtilsWordOp) => {
     if (!isEditMode) {
         if (op.op_type === 'equal') return;
+        setPresetKind(null);
         setSelectedWordIndex(index);
         setSelectedOp(null);
         setShowStats(false);
@@ -485,9 +522,17 @@ export default function ComparisonResultPage({ params }: { params: { id: string 
         return op;
     }));
 
+    setRangeUndo(null);
     setEditPast(history => [...history, comp.word_ops]);
     setEditFuture([]);
-    setComp({ ...comp, word_ops: resolvedOps as any });
+    // Splitting a transposition can propagate its class to the two replacements.
+    const normalized = resolvedOps.map(word => {
+      if (word.op_type !== 'replace') return word;
+      const cls = classes.find(c => c.kind === 'word' && c.id === word.class_id);
+      return word.significance_backup || cls?.system_key === 'insignificant'
+        ? withWordClass(word, cls, hiddenCharId) : word;
+    });
+    setComp({ ...comp, word_ops: normalized });
     setOperationsDirty(true);
     setStats(null);
     setSelectedWordIndices([]);
@@ -500,12 +545,15 @@ export default function ComparisonResultPage({ params }: { params: { id: string 
     if (!comp || editingBusy) return;
     const history = redo ? editFuture : editPast;
     if (!history.length) return;
+    cancelRange(); setRangeUndo(null);
     const words = history[history.length - 1];
     if (redo) { setEditPast([...editPast, comp.word_ops]); setEditFuture(history.slice(0, -1)); }
     else { setEditFuture([...editFuture, comp.word_ops]); setEditPast(history.slice(0, -1)); }
     setComp({ ...comp, word_ops: words }); setOperationsDirty(true); setStats(null);
     setSelectedOp(null); setSelectedWordIndex(null); setSelectedWordIndices([]);
   };
+
+  const hiddenCharId = classes.find(cls => cls.system_key === 'insignificant_char')?.id;
 
   const getClassColor = (classId: number | null) => {
       if (!classId) return '#e0e7ff';
@@ -525,9 +573,12 @@ export default function ComparisonResultPage({ params }: { params: { id: string 
       </div>
   );
   if (!comp) return null;
+  const saved = comp.saved && !operationsDirty;
+  const saveLabel = saved ? 'Сохранено' : 'Сохранить в историю';
+  const editLabel = isEditMode ? 'Редактирование включено' : 'Редактировать';
 
   return (
-    <div className="comparison-layout min-h-screen bg-slate-50 flex relative overflow-hidden font-sans text-slate-900"
+    <div className="comparison-layout min-h-screen bg-slate-50 flex relative overflow-clip font-sans text-slate-900"
       data-resizing={resizingSidebar} style={{ '--comparison-sidebar-width': `${sidebarWidth}px` } as CSSProperties}>
        {fontFamily && (
            <style jsx global>{`
@@ -542,41 +593,25 @@ export default function ComparisonResultPage({ params }: { params: { id: string 
 
        <div data-sidebar-open={sidebarOpen} className="comparison-workspace min-w-0 flex-1 p-4 sm:p-8 transition-[margin] duration-300">
           <div ref={pdfExportRef} className="w-full min-w-0 max-w-6xl mx-auto bg-white p-4 sm:p-8 rounded-xl shadow-sm min-h-[85vh] border border-slate-100 flex flex-col">
-              <div className="flex flex-wrap gap-4 justify-between items-center mb-8 pb-4 border-b border-slate-100">
-                 <div className="min-w-0 flex items-center gap-4 flex-wrap">
-                     <div className="min-w-0 [overflow-wrap:anywhere]">
-                        <h1 className="text-2xl font-bold text-slate-900 break-words">{comp.title || `Сравнение №${comp.id}`}</h1>
-                        {(comp.base_text_title || comp.other_text_title) && (
-                            <p className="text-sm text-slate-500 mt-1">
-                                {comp.base_text_title || 'Неизвестный текст'} <span className="mx-1 text-slate-300">и</span> {comp.other_text_title || 'Неизвестный текст'}
-                            </p>
-                        )}
-                     </div>
-                     <div className="pdf-exclude flex items-center gap-2 flex-wrap">
-                     {(!comp.saved || operationsDirty) && (
-                         <button type="button" onClick={handleSaveComparison} className="bg-emerald-600 text-white px-3 py-1.5 text-sm font-medium rounded-lg hover:bg-emerald-700 transition-colors shadow-sm flex items-center gap-2">
-                             <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 7H5a2 2 0 00-2 2v9a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-3m-1 4l-3 3m0 0l-3-3m3 3V4" /></svg>
-                             Сохранить в историю
-                         </button>
-                     )}
-                     {comp.saved && !operationsDirty && <span className="bg-emerald-50 text-emerald-700 px-3 py-1.5 text-sm font-medium rounded-lg border border-emerald-100 flex items-center gap-1">
-                         <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" /></svg>
-                         Сохранено
-                     </span>}
-                     <button type="button" disabled={editingBusy} onClick={() => { setShowPresetForm(true); setPresetError(''); setPresetSuccess(''); }} className="bg-amber-500 text-white px-3 py-1.5 text-sm font-medium rounded-lg hover:bg-amber-600 transition-colors shadow-sm flex items-center gap-2">
-                         <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" /></svg>
-                         Сохранить как пресет
-                     </button>
-                     <div className="relative" ref={exportMenuRef}>
-                       <button
-                         type="button"
-                         disabled={pdfExporting}
-                         onClick={() => setExportMenuOpen((o) => !o)}
-                         className="bg-blue-600 text-white px-3 py-1.5 text-sm font-medium rounded-lg hover:bg-blue-700 transition-colors shadow-sm flex items-center gap-2 disabled:opacity-60"
-                       >
-                         <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" /></svg>
-                         Экспорт
-                         <svg className="w-3 h-3 opacity-80" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" /></svg>
+              <div className="mb-2 min-w-0 [overflow-wrap:anywhere]">
+                <h1 className="text-2xl font-bold text-slate-900 break-words">{comp.title || `Сравнение №${comp.id}`}</h1>
+                {(comp.base_text_title || comp.other_text_title) && (
+                    <p className="text-sm text-slate-500 mt-1">
+                        {comp.base_text_title || 'Неизвестный текст'} <span className="mx-1 text-slate-300">и</span> {comp.other_text_title || 'Неизвестный текст'}
+                    </p>
+                )}
+              </div>
+              <div role="group" aria-label="Действия со сравнением"
+                className="comparison-tools pdf-exclude sticky top-16 z-20 flex flex-wrap items-center gap-2 bg-white py-3 mb-6 border-b border-slate-100">
+                    <button type="button" title={saveLabel} aria-label={saveLabel} className="compare-action"
+                      disabled={editingBusy || saved} data-success={saved} onClick={() => { cancelRange(); handleSaveComparison(); }}>
+                      {saved ? <Check size={19}/> : <Save size={18}/>}
+                    </button>
+                    <div className="relative" ref={exportMenuRef}>
+                       <button type="button" title={success === 'export' ? 'Экспортировано' : 'Экспорт'} aria-label="Экспорт"
+                         disabled={pdfExporting || editingBusy} aria-expanded={exportMenuOpen} aria-pressed={exportMenuOpen}
+                         onClick={() => { cancelRange(); setExportMenuOpen(o => !o); }} className="compare-action" data-success={success === 'export'}>
+                         {success === 'export' ? <Check size={19}/> : pdfExporting ? <Loader2 size={18} className="animate-spin"/> : <Download size={18}/>}
                        </button>
                        {exportMenuOpen && (
                          <div className="absolute left-0 top-full z-40 mt-1 min-w-[11rem] rounded-lg border border-slate-200 bg-white py-1 shadow-lg">
@@ -604,38 +639,38 @@ export default function ComparisonResultPage({ params }: { params: { id: string 
                          </div>
                        )}
                      </div>
-                     <button type="button" onClick={() => { setIsEditMode(!isEditMode); setSelectedWordIndex(null); if(!isEditMode){ setSelectedOp(null); setShowStats(false); } else { setSelectedWordIndices([]); } }} className={`px-3 py-1.5 text-sm font-medium rounded-lg transition-colors shadow-sm flex items-center gap-2 ${isEditMode ? 'bg-indigo-600 text-white' : 'bg-white border border-slate-300 text-slate-700 hover:bg-slate-50'}`}>
-                         <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z" /></svg>
-                         {isEditMode ? 'Редактирование включено' : 'Редактировать'}
+                     <button type="button" title={editLabel} aria-label={editLabel} disabled={editingBusy}
+                       aria-pressed={isEditMode} className="compare-action" onClick={() => {
+                         cancelRange(); setPresetKind(null); setIsEditMode(!isEditMode); setSelectedWordIndex(null);
+                         setSelectedOp(null); setShowStats(false); setSelectedWordIndices([]);
+                       }}><Pencil size={18}/></button>
+                     <button type="button" title="Выделить словесные изменения" aria-label="Выделить словесные изменения"
+                       disabled={editingBusy} aria-pressed={pickingRange} className="compare-action" onClick={toggleRange}
+                       data-success={success === 'range' && !pickingRange}>
+                       {success === 'range' && !pickingRange ? <Check size={19}/> : <Highlighter size={19}/>}
                      </button>
-                     {(editPast.length > 0 || editFuture.length > 0) && <>
-                       <button type="button" disabled={!editPast.length || editingBusy} onClick={() => restoreEdit(false)} className="px-3 py-1.5 text-sm border rounded-lg disabled:opacity-40">Отменить правку</button>
-                       <button type="button" disabled={!editFuture.length || editingBusy} onClick={() => restoreEdit(true)} className="px-3 py-1.5 text-sm border rounded-lg disabled:opacity-40">Повторить правку</button>
-                     </>}
-                     <button type="button" onClick={() => { setShowStats(true); setSelectedWordIndex(null); setSelectedOp(null); setIsEditMode(false); }} className="bg-indigo-600 text-white px-3 py-1.5 text-sm font-medium rounded-lg hover:bg-indigo-700 transition-colors shadow-sm flex items-center gap-2">
-                         <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z" /></svg>
-                         Статистика
-                     </button>
+                     <button type="button" title="Статистика" aria-label="Статистика" disabled={editingBusy}
+                       aria-pressed={showStats} className="compare-action" onClick={() => {
+                         cancelRange(); setPresetKind(null); setShowStats(!showStats); setSelectedWordIndex(null); setSelectedOp(null); setIsEditMode(false);
+                       }}><BarChart3 size={19}/></button>
+                     <div role="group" aria-label="Пресеты" className="preset-pair flex items-center border border-violet-400 rounded-lg">
+                       {(['char', 'word'] as const).map(kind => {
+                         const count = grouped(comp.preset_rules.filter(rule => rule.kind === kind)).length;
+                         const Icon = success === kind ? Check : kind === 'char' ? CaseSensitive : TextCursorInput;
+                         return <button type="button" key={kind} title={titles[kind] + ' · ' + count} aria-label={titles[kind]}
+                           disabled={editingBusy} aria-pressed={presetKind === kind} aria-controls="comparison-sidebar"
+                           data-success={success === kind} className="compare-action" onClick={() => togglePreset(kind)}>
+                           <Icon size={20}/>
+                         </button>;
+                       })}
                      </div>
-                 </div>
-                 <button type="button" className="pdf-exclude text-slate-400 hover:text-slate-600 transition-colors flex items-center gap-1 text-sm font-medium shrink-0" onClick={() => router.push('/dashboard')}>
-                     Закрыть
-                     <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" /></svg>
-                 </button>
+                     {(editPast.length > 0 || editFuture.length > 0) && <>
+                       <button type="button" title="Отменить правку" aria-label="Отменить правку" disabled={!editPast.length || editingBusy}
+                         onClick={() => restoreEdit(false)} className="compare-action"><Undo2 size={18}/></button>
+                       <button type="button" title="Повторить правку" aria-label="Повторить правку" disabled={!editFuture.length || editingBusy}
+                         onClick={() => restoreEdit(true)} className="compare-action"><Redo2 size={18}/></button>
+                     </>}
               </div>
-
-              {showPresetForm && <form onSubmit={event => { event.preventDefault(); handleSaveAsPreset(); }} className="pdf-exclude mb-6 rounded-lg border border-amber-200 bg-amber-50 p-4 space-y-3">
-                <label htmlFor="preset-name" className="block text-sm font-medium">Название пресета</label>
-                <div className="flex gap-2 flex-wrap">
-                  <input id="preset-name" autoFocus required maxLength={200} value={presetName} disabled={editingBusy}
-                    onChange={event => setPresetName(event.target.value)} className="border rounded-lg px-3 py-2 flex-1 min-w-48" />
-                  <button type="submit" disabled={editingBusy || !presetName.trim()} className="bg-amber-600 text-white rounded-lg px-4 py-2 disabled:opacity-50">{editingBusy ? 'Сохранение…' : 'Сохранить пресет'}</button>
-                  <button type="button" disabled={editingBusy} onClick={() => setShowPresetForm(false)} className="px-3 py-2 text-slate-600">Отмена</button>
-                </div>
-                <p className="text-sm text-slate-600">Будут сохранены словесные классы и посимвольные классы с контекстом слов, включая текущие правки.</p>
-                {presetError && <p role="alert" className="text-sm text-red-700">{presetError}</p>}
-              </form>}
-              {presetSuccess && <p role="status" className="pdf-exclude mb-5 text-sm text-emerald-700">Пресет «{presetSuccess}» сохранён. <a href="/presets" className="underline">Перейти к пресетам</a></p>}
 
               <p className="pdf-exclude mb-3 text-sm text-slate-500">Разделители: {(comp.separators || [' ']).map(separatorLabel).join(', ')}</p>
               <div className="pdf-exclude mb-6 flex flex-wrap items-center gap-3">
@@ -684,12 +719,24 @@ export default function ComparisonResultPage({ params }: { params: { id: string 
                 const pairNumbers = new Map<number, number>();
                 comp.word_ops.forEach((word, index) => { if (word.op_type === 'transpose') pairNumbers.set(index, pairNumbers.size + 1); });
                 const renderToken = (op: WordOp, idx: number) => {
+                  if (pickingRange && op.op_type === 'equal') return <button key={idx} type="button" data-flow-index={idx}
+                    className="comparison-token-text whitespace-pre-wrap align-bottom leading-normal py-0.5 border-b-2 border-transparent">{op.base_token}</button>;
                   if (op.op_type === 'equal') return <span key={idx} data-flow-index={idx} className="comparison-token-text whitespace-pre-wrap mr-1.5 inline-block align-bottom leading-normal py-0.5 border-b-2 border-transparent">{op.base_token}</span>;
+                  const cls = resolveWordClass(op, classes);
+                  const hidden = op.op_type === 'replace' && hiddenCharId != null ? op.char_ops.filter(c => c.class_id === hiddenCharId) : [];
+                  const charInfo = hidden.length > 0 && <HiddenCharacters changes={hidden} index={idx}
+                    word={wordChangeLabel(op)} onSelect={handleBadgeClick} />;
                   if (isInsignificant(op, classes)) {
-                    if (op.op_type === 'replace' || op.op_type === 'transpose') return <InsignificantReplacement key={idx} word={op} index={idx} classes={classes} pairNumber={pairNumbers.get(idx)} onSelect={() => handleWordClick(idx, op as UtilsWordOp)} />;
+                    if (op.op_type === 'replace' || op.op_type === 'transpose') return <InsignificantReplacement
+                      key={idx} word={op} index={idx} onSelect={() => handleWordClick(idx, op as UtilsWordOp)}>
+                      {charInfo}
+                    </InsignificantReplacement>;
+                    if (pickingRange) return <button key={idx} type="button" data-flow-index={idx} title="Скрытое словесное изменение"
+                      className="comparison-token-text whitespace-pre-wrap leading-normal text-slate-500 border-b-2 border-dotted border-slate-400 py-0.5">
+                      {op.base_token || op.other_token}
+                    </button>;
                     return <span key={idx} data-hidden-index={idx} aria-hidden="true" className="inline-block align-bottom w-0 h-0 overflow-hidden" />;
                   }
-                  const cls = resolveWordClass(op, classes);
                   const selected = isEditMode ? selectedWordIndices.includes(idx) : selectedWordIndex === idx;
                   if (op.op_type === 'transpose') return <TranspositionToken key={idx} word={op} index={idx} number={pairNumbers.get(idx)!}
                     color={cls?.color_hex} selected={selected} onSelect={() => handleWordClick(idx, op as UtilsWordOp)} />;
@@ -706,13 +753,15 @@ export default function ComparisonResultPage({ params }: { params: { id: string 
                   if (op.op_type !== 'replace') return <span key={idx} className="mr-1.5 inline-flex align-bottom">{token}</span>;
                   return <span key={idx} className="mr-1.5 inline-flex flex-col items-center align-bottom relative min-h-[3.5rem] justify-end">
                     <span className="comparison-char-ops flex flex-wrap justify-center gap-[2px] mb-1 min-h-[18px] max-w-full">
-                      {op.char_ops.map((c, charIndex) => <button key={charIndex} type="button"
+                      {op.char_ops.map((c, charIndex) => c.class_id === hiddenCharId ? null :
+                      <button key={charIndex} data-char-index={`${idx}-${charIndex}`} type="button"
                         aria-label={`Посимвольное изменение: ${c.from_str || '∅'} → ${c.to_str || '∅'}`}
                         onClick={() => isEditMode ? handleWordClick(idx, op as UtilsWordOp) : handleBadgeClick(c)}
                         style={{ backgroundColor: getClassColor(c.class_id) }}
                         className="char-op-badge min-w-[18px] min-h-[18px] max-w-full px-1.5 flex items-center justify-center rounded text-[10px] leading-4 border border-black/10 text-slate-900 font-bold whitespace-pre-wrap [overflow-wrap:anywhere] hover:shadow-sm">
                         {c.op_type === 'change' ? `${c.from_str} → ${c.to_str}` : c.op_type === 'insert' ? `→ ${c.to_str}` : `${c.from_str} →`}
                       </button>)}
+                      {charInfo}
                     </span>
                     {token}
                   </span>;
@@ -720,24 +769,26 @@ export default function ComparisonResultPage({ params }: { params: { id: string 
 
                 return (
                   <div
-                    ref={contentRef}
+                    ref={contentRef} data-picking-range={pickingRange}
                     className={`relative min-w-0 w-full comparison-content text-[1.05rem] text-slate-800 flex-1 ${!fontFamily ? 'font-serif' : ''}`}
                   >
-                    <WordClassAnnotations contentRef={contentRef} words={comp.word_ops} classes={classes}
-                      onAssign={handleAssignWordClassAt}
-                      layoutKey={`${fontFamily}-${selectedWordIndex !== null}-${!!selectedOp}-${showStats}-${isEditMode}`}
-                      onSelect={index => { setIsEditMode(false); setSelectedWordIndices([]); setSelectedWordIndex(index); setSelectedOp(null); setShowStats(false); }} />
+                    {pickingRange ? <WordRange contentRef={contentRef} words={comp.word_ops} classes={classes}
+                      onApply={applyAssignments} onCancel={cancelRange} busy={editingBusy} unsaved={operationsDirty}/>
+                      : <WordClassAnnotations contentRef={contentRef} words={comp.word_ops} classes={classes}
+                      onAssign={handleAssignWordClassAt} pairNumbers={pairNumbers}
+                      layoutKey={`${presetKind}-${fontFamily}-${selectedWordIndex !== null}-${!!selectedOp}-${showStats}-${isEditMode}`}
+                      onSelect={index => { setPresetKind(null); setIsEditMode(false); setSelectedWordIndices([]); setSelectedWordIndex(index); setSelectedOp(null); setShowStats(false); }} />}
                     {paragraphs.map((items, pIdx) => (
                       <div
                         key={pIdx}
                         className={`min-w-0 flex gap-4 items-start ${pIdx === 0 ? '' : 'mt-6'}`}
                       >
-                        <div className="w-16 shrink-0 text-right text-xs text-slate-400 select-none tabular-nums pt-2">
-                          <RowClassAction number={pIdx + 1}
+                        <div className="w-20 shrink-0 text-right text-xs text-slate-400 select-none tabular-nums pt-2">
+                          {pickingRange ? pIdx + 1 : <RowClassAction number={pIdx + 1}
                             remaining={items.filter(({ op }) => op.op_type !== 'equal' && !isInsignificant(op, classes)).length}
                             hasChanges={items.some(({ op }) => op.op_type !== 'equal')}
                             unsaved={operationsDirty}
-                            onApply={() => handleMakeRowInsignificant(items.map(item => item.idx))} />
+                            onApply={() => handleMakeRowInsignificant(items.map(item => item.idx))} />}
                         </div>
                         <div className="comparison-flow flex-1 min-w-0 leading-[2.5rem]">
                           {items.map(({ idx, op }) => renderToken(op, idx))}
@@ -750,62 +801,22 @@ export default function ComparisonResultPage({ params }: { params: { id: string 
            </div>
        </div>
 
+       {rangeUndo && !pickingRange && !sidebarOpen && <RangeUndo count={rangeUndo.length} busy={editingBusy}
+         onUndo={() => applyAssignments(rangeUndo, true)} onClose={() => setRangeUndo(null)} />}
+
        <div id="comparison-sidebar" aria-hidden={!sidebarOpen} style={{ width: sidebarWidth }}
          className={`fixed top-16 bottom-0 right-0 max-w-full bg-white shadow-2xl border-l border-slate-100 transform transition-transform duration-300 ease-in-out z-30 flex flex-col ${sidebarOpen ? 'translate-x-0' : 'translate-x-full'}`}>
            <SidebarResizeHandle width={sidebarWidth} enabled={sidebarOpen} onWidthChange={setSidebarWidth} onResizing={setResizingSidebar} />
+           {presetKind && <PresetSidebar key={presetKind} kind={presetKind} comparison={comp} classes={classes}
+             onChange={changeRules} onPublish={publishRules} busy={editingBusy}
+             onShow={showOccurrence} onClose={() => setPresetKind(null)} />}
            {selectedWordIndex !== null && comp.word_ops[selectedWordIndex] && <WordClassSidebar
              key={selectedWordIndex} word={comp.word_ops[selectedWordIndex]} classes={classes} unsaved={operationsDirty}
              onAssign={(classId, createdClass) => handleAssignWordClassAt(selectedWordIndex, classId, createdClass)} onCreate={cls => setClasses(current => [...current, { ...cls, is_global: false }])}
              onClose={() => setSelectedWordIndex(null)} />}
-           {selectedOp && (
-               <>
-                   <div className="p-6 border-b border-slate-100 flex justify-between items-center bg-slate-50/50">
-                       <h2 className="text-lg font-bold text-slate-900">Класс посимвольного изменения</h2>
-                       <button onClick={() => setSelectedOp(null)} className="text-slate-400 hover:text-slate-600 transition-colors">
-                           <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" /></svg>
-                       </button>
-                   </div>
-                   <div className="flex-1 overflow-y-auto p-6 space-y-8">
-                       <div>
-                           <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-3">Операция</label>
-                           <div className="p-4 bg-slate-50 rounded-lg border border-slate-200 text-center">
-                               <div className="text-2xl font-mono text-slate-800 mb-1 comparison-content">
-                                   {selectedOp.op_type === 'change' ? (<span className="flex items-center justify-center gap-3"><span className="bg-white px-2 py-1 rounded border shadow-sm">{selectedOp.from_str}</span><span className="text-slate-400">→</span><span className="bg-white px-2 py-1 rounded border shadow-sm">{selectedOp.to_str}</span></span>) : selectedOp.op_type === 'insert' ? <span className="text-emerald-600">→ "{selectedOp.to_str}"</span> : <span className="text-rose-600">"{selectedOp.from_str}" →</span>}
-                               </div>
-                               <div className="text-xs text-slate-500 mt-2 font-medium capitalize">{operationLabel(selectedOp.op_type)}</div>
-                           </div>
-                       </div>
-                       <div>
-                           <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-3">Назначить класс</label>
-                           <select className="block w-full rounded-lg border-slate-200 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 py-2.5 px-3 border bg-white" value={selectedClassId} onChange={(e) => setSelectedClassId(e.target.value)}>
-                               <option value="">Без класса</option>
-                               {classes.filter(cls => cls.kind === 'char' && (!cls.hidden || String(cls.id) === selectedClassId)).map(cls => <option key={cls.id} value={cls.id}>{cls.display_name}</option>)}
-                           </select>
-                       </div>
-                       <div>
-                           <div className="flex items-center justify-between mb-3">
-                               <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Похожие изменения</span>
-                               <span className="bg-slate-100 text-slate-600 text-xs px-2 py-0.5 rounded-full font-medium">Найдено: {groupItems.length}</span>
-                           </div>
-                           <div className="max-h-60 overflow-y-auto bg-slate-50 rounded-lg border border-slate-200 divide-y divide-slate-100 custom-scrollbar">
-                               {groupItems.map((item, index) => (
-                                   <div key={index} className="p-3 text-sm flex justify-between items-center hover:bg-white transition-colors">
-                                       <span className="comparison-content text-slate-700">{item.old_word} <span className="text-slate-400 mx-1">→</span> {item.new_word}</span>
-                                       <span className="text-xs text-slate-400 font-mono">#{item.char_op_id}</span>
-                                   </div>
-                               ))}
-                           </div>
-                           <label className="flex items-center mt-4 cursor-pointer group select-none">
-                               <input type="checkbox" className="w-4 h-4 text-indigo-600 border-slate-300 rounded focus:ring-indigo-500" checked={applyToAll} onChange={(e) => setApplyToAll(e.target.checked)} />
-                               <span className="ml-2 text-sm text-slate-700 group-hover:text-indigo-600 transition-colors font-medium">Применить ко всем изменениям: {groupItems.length}</span>
-                           </label>
-                       </div>
-                   </div>
-                   <div className="p-6 border-t border-slate-100 bg-slate-50/50">
-                       <button onClick={handleSaveClass} className="w-full bg-indigo-600 text-white py-3 rounded-lg hover:bg-indigo-700 font-semibold shadow-sm transition-all transform active:scale-[0.98]">Сохранить изменения</button>
-                   </div>
-               </>
-           )}
+           {selectedOp && <CharClassSidebar key={selectionKey} selected={selectedOp} words={comp.word_ops}
+             classes={classes} onShow={showOccurrence} onSave={handleSaveClass}
+             unsaved={operationsDirty} onClose={() => setSelectedOp(null)} />}
 
            {isEditMode && selectedWordIndices.length > 0 && !selectedOp && (
                <>
@@ -847,7 +858,7 @@ export default function ComparisonResultPage({ params }: { params: { id: string 
                                            key={action}
                                            disabled={editingBusy}
                                            onClick={() => handleApplyEditAction(action)}
-                                           className="w-full bg-white border border-slate-200 hover:border-indigo-500 hover:bg-indigo-50 text-slate-700 py-3 px-4 rounded-lg text-left shadow-sm transition-all flex items-center justify-between group"
+                                           className="compare-action w-full text-left justify-between group"
                                        >
                                            <span className="font-medium group-hover:text-indigo-700 text-sm">{getActionLabel(action)}</span>
                                            <svg className="w-4 h-4 text-slate-400 group-hover:text-indigo-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" /></svg>

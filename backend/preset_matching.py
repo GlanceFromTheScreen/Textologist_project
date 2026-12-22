@@ -1,4 +1,4 @@
-"""Bidirectional preset rules. Character rules never match without word context."""
+"""Bidirectional preset rules. Only explicit global rules apply to unrelated words."""
 from collections import defaultdict
 
 
@@ -60,6 +60,8 @@ def collect_preset_rules(words, classes):
 class PresetMatcher:
     def __init__(self, rules, classes):
         self.classes = classes
+        self.global_index = defaultdict(list)
+        self.exact_index = defaultdict(list)
         self.char_index = defaultdict(list)
         self.word_index = defaultdict(list)
         for rule in rules:
@@ -70,7 +72,12 @@ class PresetMatcher:
             key = operation_key(value(rule, 'op_type'), value(rule, 'from_str'), value(rule, 'to_str'))
             if kind == 'word':
                 self.word_index[key].append(rule)
+            elif value(rule, 'context_mode') == 'all':
+                self.global_index[key].append(rule)
             elif value(rule, 'base_word') and value(rule, 'other_word'):
+                if value(rule, 'context_mode') == 'exact':
+                    self.exact_index[key, context_key(value(rule, 'base_word'), value(rule, 'other_word'))].append(rule)
+                    continue
                 for word in {value(rule, 'base_word'), value(rule, 'other_word')}:
                     self.char_index[(key, word)].append(rule)
 
@@ -79,9 +86,11 @@ class PresetMatcher:
             return None
         key = operation_key(op_type, old, new)
         candidates = [rule for word in {base_word, other_word} for rule in self.char_index.get((key, word), [])]
-        if not candidates:
-            return None
         context = context_key(base_word, other_word)
+        candidates.extend(self.exact_index.get((key, context), []))
+        if not candidates:
+            rules = self.global_index.get(key)
+            return min((value(r, 'class_id') for r in rules), key=lambda c: class_rank(c, self.classes)) if rules else None
         # An exact pair takes precedence over a single overlapping word. Class-name
         # tie breaking retains the old preset policy and is independent of direction.
         rule = min(candidates, key=lambda r: (

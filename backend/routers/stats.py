@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
-from sqlalchemy import func, desc, distinct
+from sqlalchemy import desc, distinct, func
 from typing import Annotated, Dict, Literal
 from .. import schemas, models, dependencies
 import collections
@@ -22,15 +22,19 @@ def get_comparison_stats(
     if not comp:
         raise HTTPException(status_code=404, detail="Comparison not found")
         
-    word_filters = [models.ComparisonWordOp.comparison_id == comp_id]
-    insignificant = models.ComparisonWordOp.word_class.has(
-        models.ClassCatalog.system_key == "insignificant"
-    )
-    if significance == "insignificant":
-        word_filters.append(insignificant)
-    elif significance == "significant":
-        # NOT EXISTS also includes changes without an assigned word class.
-        word_filters.append(~insignificant)
+    # Both levels store the active class, including inherited insignificance.
+    word, char = models.ComparisonWordOp, models.ComparisonCharOp
+    builtins = dict(db.query(models.ClassCatalog.system_key, models.ClassCatalog.id)
+                    .filter(models.ClassCatalog.system_key.isnot(None)).all())
+    effective_class = word.class_id
+    insignificant = effective_class.is_not_distinct_from(builtins["insignificant"])
+    word_filters = [word.comparison_id == comp_id]
+    char_filters = [word.comparison_id == comp_id]
+    char_insignificant = char.class_id.is_not_distinct_from(builtins["insignificant_char"])
+    if significance != "all":
+        hidden = significance == "insignificant"
+        word_filters.append(insignificant if hidden else ~insignificant)
+        char_filters.append(char_insignificant if hidden else ~char_insignificant)
 
     # Overview always includes both categories, independently of the chart/table filter.
     kinds = ("replace", "insert", "delete", "transpose")
@@ -39,7 +43,7 @@ def get_comparison_stats(
     total_rows = db.query(
         models.ComparisonWordOp.op_type, models.ClassCatalog.system_key,
         func.count(models.ComparisonWordOp.id)
-    ).outerjoin(models.ClassCatalog, models.ComparisonWordOp.class_id == models.ClassCatalog.id
+    ).outerjoin(models.ClassCatalog, effective_class == models.ClassCatalog.id
     ).filter(models.ComparisonWordOp.comparison_id == comp_id
     ).group_by(models.ComparisonWordOp.op_type, models.ClassCatalog.system_key).all()
     for kind, system_key, count in total_rows:
@@ -74,26 +78,26 @@ def get_comparison_stats(
     # words and the character snapshots inside a transposition are not changes.
     changed_filters = [*word_filters, models.ComparisonWordOp.op_type != models.WordOpType.equal]
     word_dist_rows = db.query(
-        models.ComparisonWordOp.class_id, models.ClassCatalog.display_name,
+        effective_class, models.ClassCatalog.display_name,
         models.ClassCatalog.color_hex, func.count(models.ComparisonWordOp.id).label('count')
-    ).outerjoin(models.ClassCatalog, models.ComparisonWordOp.class_id == models.ClassCatalog.id
+    ).outerjoin(models.ClassCatalog, effective_class == models.ClassCatalog.id
     ).filter(*changed_filters).group_by(
-        models.ComparisonWordOp.class_id, models.ClassCatalog.display_name, models.ClassCatalog.color_hex
-    ).order_by(desc('count'), models.ComparisonWordOp.class_id.asc().nullsfirst()).all()
+        effective_class, models.ClassCatalog.display_name, models.ClassCatalog.color_hex
+    ).order_by(desc('count'), effective_class.asc().nullsfirst()).all()
     word_class_dist = [schemas.ClassDistributionItem(
         class_id=row[0], display_name=row[1] or "Без класса", color_hex=row[2] or "#cccccc", count=row[3]
     ) for row in word_dist_rows]
 
     word_op_rows = db.query(
         models.ComparisonWordOp.op_type, models.ComparisonWordOp.base_token, models.ComparisonWordOp.other_token,
-        models.ComparisonWordOp.class_id, models.ClassCatalog.display_name, models.ClassCatalog.color_hex,
+        effective_class, models.ClassCatalog.display_name, models.ClassCatalog.color_hex,
         func.count(models.ComparisonWordOp.id).label('count')
-    ).outerjoin(models.ClassCatalog, models.ComparisonWordOp.class_id == models.ClassCatalog.id
+    ).outerjoin(models.ClassCatalog, effective_class == models.ClassCatalog.id
     ).filter(*changed_filters).group_by(
         models.ComparisonWordOp.op_type, models.ComparisonWordOp.base_token, models.ComparisonWordOp.other_token,
-        models.ComparisonWordOp.class_id, models.ClassCatalog.display_name, models.ClassCatalog.color_hex
+        effective_class, models.ClassCatalog.display_name, models.ClassCatalog.color_hex
     ).order_by(desc('count'), models.ComparisonWordOp.op_type, models.ComparisonWordOp.base_token,
-               models.ComparisonWordOp.other_token, models.ComparisonWordOp.class_id.asc().nullsfirst()).limit(10).all()
+               models.ComparisonWordOp.other_token, effective_class.asc().nullsfirst()).limit(10).all()
     top_word_ops = [schemas.TopWordOp(
         op_type=row[0], from_token=row[1], to_token=row[2], class_id=row[3],
         display_name=row[4] or "Без класса", color_hex=row[5] or "#cccccc", count=row[6]
@@ -127,7 +131,7 @@ def get_comparison_stats(
         models.ComparisonWordOp, models.ComparisonCharOp.word_op_id == models.ComparisonWordOp.id
     ).filter(
         models.ComparisonCharOp.comparison_id == comp_id,
-        *word_filters,
+        *char_filters,
     ).group_by(
         models.ComparisonCharOp.op_type,
         models.ComparisonCharOp.from_str,
@@ -188,7 +192,7 @@ def get_comparison_stats(
         models.ClassCatalog, models.ComparisonCharOp.class_id == models.ClassCatalog.id
     ).filter(
         models.ComparisonCharOp.comparison_id == comp_id,
-        *word_filters,
+        *char_filters,
     ).group_by(
         models.ComparisonCharOp.class_id,
         models.ClassCatalog.display_name,

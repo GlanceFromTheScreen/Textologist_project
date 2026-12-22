@@ -10,6 +10,11 @@ export interface WordOp {
   base_index?: number | null;
   other_index?: number | null;
   transpose_parts?: WordOp[] | null;
+  significance_backup?: {
+    class_id: number | null;
+    word_class?: WordOp['word_class'];
+    chars: (number | null)[];
+  } | null;
   id: number;
   op_type: 'equal' | 'insert' | 'delete' | 'replace' | 'transpose';
   base_token: string | null;

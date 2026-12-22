@@ -14,6 +14,7 @@ interface PresetRule {
   base_word: string | null;
   other_word: string | null;
   class_id: number | null;
+  context_mode: 'legacy' | 'exact' | 'all';
   is_deleted: boolean;
 }
 interface Preset {
@@ -75,15 +76,15 @@ export default function PresetsPage() {
       </tr></thead>
       <tbody>{rules.map(rule => {
         const cls = rule.class_id ? classes[rule.class_id] : null;
-        const legacy = rule.kind === 'char' && (!rule.base_word || !rule.other_word);
+        const legacy = rule.context_mode !== 'all' && rule.kind === 'char' && (!rule.base_word || !rule.other_word);
         return <tr key={rule.id} className={`border-t border-slate-100 ${rule.is_deleted ? 'bg-slate-50 text-slate-500' : ''}`}>
           <td className="p-3"><div className="font-medium break-words">{rule.from_str || '∅'} ↔ {rule.to_str || '∅'}</div>
             <div className="text-xs text-slate-500 mt-1">{operationNames[rule.op_type] || rule.op_type}</div></td>
-          <td className="p-3">{rule.kind === 'word' ? <span className="text-slate-500">Точная пара слов</span> : legacy ?
-            <span className="text-amber-700">Без контекста — не применяется</span> : <>{rule.base_word} ↔ {rule.other_word}<div className="text-xs text-slate-500 mt-1">Достаточно совпадения одного слова</div></>}</td>
+          <td className="p-3">{rule.kind === 'word' ? <span className="text-slate-500">Точная пара слов</span> : rule.context_mode === 'all' ? 'Все контексты' : legacy ?
+            <span className="text-amber-700">Без контекста — не применяется</span> : <>{rule.base_word} ↔ {rule.other_word}<div className="text-xs text-slate-500 mt-1">{rule.context_mode === 'exact' ? 'Точная пара слов' : 'Достаточно совпадения одного слова'}</div></>}</td>
           <td className="p-3">{cls ? <span className="inline-flex items-center gap-2"><span className="w-3 h-3 rounded-full shrink-0 border" style={{backgroundColor: cls.color_hex}} />{cls.display_name}</span> : <span className="text-slate-400">Без класса</span>}</td>
           <td className="p-3 text-right"><button type="button" disabled={busyRule !== null}
-            aria-label={`${rule.is_deleted ? 'Восстановить' : 'Удалить'} правило ${rule.from_str || '∅'} ↔ ${rule.to_str || '∅'}${rule.kind === 'char' ? ` (${rule.base_word || 'без контекста'} ↔ ${rule.other_word || 'без контекста'})` : ''}`}
+            aria-label={`${rule.is_deleted ? 'Восстановить' : 'Удалить'} правило ${rule.from_str || '∅'} ↔ ${rule.to_str || '∅'}${rule.context_mode === 'all' ? ' (все контексты)' : rule.kind === 'char' ? ` (${rule.base_word || 'без контекста'} ↔ ${rule.other_word || 'без контекста'})` : ''}`}
             onClick={() => changeRule(preset.id, rule)} className={`${rule.is_deleted ? 'text-indigo-600' : 'text-red-600'} hover:underline disabled:opacity-50`}>
             {busyRule === rule.id ? 'Сохранение…' : rule.is_deleted ? 'Восстановить' : 'Удалить правило'}
           </button></td>
@@ -105,7 +106,7 @@ export default function PresetsPage() {
       const charRules = active.filter(rule => rule.kind === 'char');
       const wordRules = active.filter(rule => rule.kind === 'word');
       const deleted = preset.rules.filter(rule => rule.is_deleted);
-      const legacy = charRules.some(rule => !rule.base_word || !rule.other_word);
+      const legacy = charRules.some(rule => rule.context_mode !== 'all' && (!rule.base_word || !rule.other_word));
       return <section key={preset.id} aria-label={preset.name} className="bg-white rounded-xl border border-slate-200 shadow-sm p-6">
         <div className="flex justify-between items-start gap-4 flex-wrap"><div>
           <h2 className="font-semibold text-xl">{preset.name}</h2>
@@ -117,7 +118,7 @@ export default function PresetsPage() {
         </div></div>
         {expandedId === preset.id && <div className="mt-5 space-y-4">
           <p className="text-sm text-slate-500">Удаление сохраняется сразу и влияет на новые сравнения. Удалённое правило можно восстановить.</p>
-          {legacy && <p className="text-sm bg-amber-50 border border-amber-100 text-amber-800 rounded-lg p-3">В этом пресете есть старые правила без контекста. Они больше не применяются. Чтобы добавить контекст, заново сохраните пресет из исходного размеченного сравнения.</p>}
+          {legacy && <p className="text-sm bg-amber-50 border border-amber-100 text-amber-800 rounded-lg p-3">В этом пресете есть старые правила без контекста. Они больше не применяются. Откройте посимвольный пресет в сравнении и выберите контексты.</p>}
           <h3 className="font-semibold">Посимвольные изменения</h3>{renderRules(preset, charRules)}
           <h3 className="font-semibold">Словесные изменения</h3>{renderRules(preset, wordRules)}
           {!!deleted.length && <details><summary className="cursor-pointer text-sm text-slate-500 mb-3">Удалённые правила ({deleted.length})</summary>{renderRules(preset, deleted)}</details>}
